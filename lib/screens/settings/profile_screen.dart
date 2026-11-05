@@ -96,6 +96,7 @@ class ProfileScreen extends ConsumerWidget {
                 _Row(Icons.apps_rounded, 'App restrictions', null, AppTheme.emerald, () => context.push('/focus/apps')),
                 _Row(Icons.language_rounded, 'Safe Browsing', null, AppTheme.emerald, () => context.push('/focus/websites')),
                 _Row(Icons.verified_user_outlined, 'Permissions', 'What Android must allow for protection to work', AppTheme.goldDark, () => context.push('/focus/permissions')),
+                _Row(Icons.support_rounded, 'Floating Focus button', 'Start Focus or SOS from over any app', AppTheme.accentPink, () => context.push('/sos-settings')),
               ]),
               _group('My tools', [
                 _Row(Icons.volunteer_activism_outlined, 'Prayer', 'Requests, answered prayers and reminders', AppTheme.gold, () => context.push('/prayer')),

@@ -49,19 +49,16 @@ void main() {
         expect(ok(u).key, key, reason: u);
       }
     });
-    test('canonical url, embed, thumbnail', () {
+    test('canonical url, thumbnail', () {
       final l = ok('https://youtu.be/dQw4w9WgXcQ?si=abc');
       expect(l.url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-      expect(l.embedUrl, startsWith('https://www.youtube.com/embed/dQw4w9WgXcQ?'));
-      expect(l.embedUrl, contains('rel=0'));
       expect(l.directThumbnailUrl, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
       expect(l.oembedUri, isNotNull);
     });
-    test('a playlist or channel is kept but has no embed', () {
+    test('a playlist or channel is kept without a video id', () {
       final l = ok('https://www.youtube.com/playlist?list=PL1234567890');
       expect(l.platform, VideoPlatform.youtube);
       expect(l.videoId, isNull);
-      expect(l.embedUrl, isNull);
     });
   });
 
@@ -72,13 +69,11 @@ void main() {
       expect(a.key, 'instagram:C1a2B3c4D5e');
       expect(b.key, a.key);
       expect(a.url, 'https://www.instagram.com/reel/C1a2B3c4D5e/');
-      expect(a.embedUrl, 'https://www.instagram.com/reel/C1a2B3c4D5e/embed/');
       expect(a.oembedUri, isNull); // no public metadata: placeholder
     });
     test('share tokens are not mistaken for shortcodes', () {
       final l = ok('https://www.instagram.com/share/reel/AbCdEfGh/');
       expect(l.videoId, isNull);
-      expect(l.embedUrl, isNull);
     });
   });
 
@@ -87,12 +82,10 @@ void main() {
       final l = ok('https://www.tiktok.com/@some.user/video/7234567890123456789?is_from_webapp=1&sender_device=pc');
       expect(l.key, 'tiktok:7234567890123456789');
       expect(l.url, 'https://www.tiktok.com/@some.user/video/7234567890123456789');
-      expect(l.embedUrl, 'https://www.tiktok.com/embed/v2/7234567890123456789');
     });
     test('short link is saved, opened outside', () {
       final l = ok('https://vm.tiktok.com/ZMabc123/');
       expect(l.platform, VideoPlatform.tiktok);
-      expect(l.embedUrl, isNull);
     });
   });
 
@@ -106,7 +99,6 @@ void main() {
     test('vimeo', () {
       final l = ok('https://vimeo.com/123456789');
       expect(l.key, 'vimeo:123456789');
-      expect(l.embedUrl, 'https://player.vimeo.com/video/123456789?autoplay=1');
     });
     test('any other link: tracking removed, same page = same key', () {
       final a = ok('https://example.com/a/b/?utm_source=x&id=2');
@@ -115,7 +107,6 @@ void main() {
       expect(a.url, 'https://example.com/a/b/?id=2');
       expect(a.key, 'url:example.com/a/b?id=2');
       expect(b.key, a.key);
-      expect(a.embedUrl, isNull);
     });
   });
 }

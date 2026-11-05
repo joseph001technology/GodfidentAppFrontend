@@ -75,6 +75,16 @@ class FocusBlockingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android requires startForeground() right after startForegroundService(), even if this service then
+        // decides to stop at once. Skipping it (the early stopSelf() calls below) throws
+        // ForegroundServiceDidNotStartInTimeException, which crashes the app and makes Android switch the
+        // accessibility service off. So the notification always goes up first.
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent != null && intent.hasExtra(EXTRA_BLOCKED_PACKAGES)) {
             // Fresh start from the app.
             blockedPackages = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES)?.toSet() ?: emptySet()
@@ -105,7 +115,6 @@ class FocusBlockingService : Service() {
         }
 
         alwaysAllowed = computeAlwaysAllowed()
-        startForeground(NOTIFICATION_ID, buildNotification())
         pollHandler.removeCallbacks(pollRunnable)
         pollHandler.post(pollRunnable)
         return START_STICKY
@@ -211,6 +220,7 @@ class FocusBlockingService : Service() {
 
     private fun buildNotification(): android.app.Notification {
         val openAppIntent = packageManager.getLaunchIntentForPackage(ownPackageName)
+            ?: Intent(this, MainActivity::class.java) // never null: PendingIntent.getActivity(null) would crash
         val pendingIntent = PendingIntent.getActivity(
             this, 0, openAppIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT

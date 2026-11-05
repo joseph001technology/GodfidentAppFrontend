@@ -1,5 +1,4 @@
 import 'package:flutter/foundation.dart';
-import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
 /// One waiting Focus session (see FocusQueue.kt). Oldest first; at most 3 wait.
@@ -140,6 +139,15 @@ class NativeSession {
       return (level: code, target: i < 0 ? '' : r.substring(i + 1));
     } catch (_) {
       return (level: 0, target: 'error');
+    }
+  }
+
+  /// Whether this device has an OEM auto-start / startup manager screen.
+  static Future<bool> hasAutostart() async {
+    try {
+      return await _ch.invokeMethod<bool>('hasAutostartSettings') ?? false;
+    } catch (_) {
+      return false;
     }
   }
 

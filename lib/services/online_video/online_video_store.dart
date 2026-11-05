@@ -2,6 +2,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../models/online_video.dart';
 import 'online_video_gateway.dart';
+import 'online_video_remote.dart';
 import 'video_link.dart';
 
 enum AddKind {
@@ -20,20 +21,32 @@ enum AddKind {
   /// A video site's front page, not a video.
   homepageOnly,
 
-  /// The phone's database refused (full storage?). Nothing was saved.
+  /// Nothing was saved (the phone's database or the server failed unexpectedly).
   failed,
+
+  /// The server could not be reached. The link was NOT saved.
+  offline,
+
+  /// Not signed in (or the session ended). The link was NOT saved.
+  signIn,
+
+  /// The server refused it; [AddOutcome.detail] says why (for example the library is full).
+  rejected,
 }
 
 class AddOutcome {
   final AddKind kind;
   final OnlineVideo? video;
-  const AddOutcome(this.kind, [this.video]);
+
+  /// The server's explanation for [AddKind.rejected].
+  final String? detail;
+  const AddOutcome(this.kind, [this.video, this.detail]);
 
   bool get ok => kind == AddKind.added || kind == AddKind.duplicate;
 }
 
-/// Saving links: validates the text, recognises the platform, rejects duplicates
-/// and stores the entry in the phone's local database.
+/// Saving links: validates the text, recognises the platform, and saves the link through the gateway
+/// (the Godfident server, with a copy kept on the phone). A video already saved is reported, not duplicated.
 ///
 /// Saving never waits for a title, a thumbnail or a playable embed. Those are
 /// looked up later, lazily, and their absence never stops a link being saved.
@@ -56,15 +69,28 @@ class OnlineVideoStore {
       });
     }
 
-    final res = await _gw.add(
-      id: _uuid.v4(),
-      url: link.url,
-      key: link.key,
-      platform: link.platform,
-      title: _titleHint(subject),
-      thumbUrl: link.directThumbnailUrl,
-      collectionId: collectionId,
-    );
+    final AddResult res;
+    try {
+      res = await _gw.add(
+        id: _uuid.v4(),
+        url: link.url,
+        key: link.key,
+        platform: link.platform,
+        title: _titleHint(subject),
+        thumbUrl: link.directThumbnailUrl,
+        collectionId: collectionId,
+      );
+    } on CloudException catch (e) {
+      return switch (e.problem) {
+        CloudProblem.offline => const AddOutcome(AddKind.offline),
+        CloudProblem.signIn => const AddOutcome(AddKind.signIn),
+        CloudProblem.rejected => AddOutcome(AddKind.rejected, null, e.message),
+        // detail 'server_missing': the server answered 404, i.e. it does not have the Online videos routes deployed.
+        CloudProblem.server => AddOutcome(AddKind.failed, null, e.status == 404 ? 'server_missing' : null),
+      };
+    } catch (_) {
+      return const AddOutcome(AddKind.failed);
+    }
     switch (res.status) {
       case AddStatus.added:
         return AddOutcome(AddKind.added, res.video);
@@ -99,6 +125,12 @@ class OnlineVideoStore {
         return 'That is a website’s front page, not a video. Open the video and share its link.';
       case AddKind.failed:
         return 'Could not save the link. Please try again.';
+      case AddKind.offline:
+        return 'You are offline. Saving a link needs the internet.';
+      case AddKind.signIn:
+        return 'Please sign in to save links to your Online videos.';
+      case AddKind.rejected:
+        return o.detail ?? 'Godfident could not save that link.';
     }
   }
 }

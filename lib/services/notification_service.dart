@@ -47,12 +47,23 @@ class NotificationService {
       tz_data.initializeTimeZones();
       final timezone = await FlutterTimezone.getLocalTimezone();
       final String tzName = timezone.identifier;
-      tz.setLocalLocation(tz.getLocation(tzName));
-    } catch (e) {
-      if (kDebugMode) {
-        print('Could not initialize timezone: $e');
+      try {
+        tz.setLocalLocation(tz.getLocation(tzName));
+      } catch (locErr) {
+        final offset = DateTime.now().timeZoneOffset;
+        final match = _findMatchingLocation(offset);
+        tz.setLocalLocation(match ?? tz.UTC);
+        if (kDebugMode) {
+          print('[NotificationService] tz.getLocation("$tzName") failed ($locErr), fallback to ${match?.name ?? "UTC"} (offset: $offset)');
+        }
       }
-      tz.setLocalLocation(tz.UTC);
+    } catch (e) {
+      final offset = DateTime.now().timeZoneOffset;
+      final match = _findMatchingLocation(offset);
+      tz.setLocalLocation(match ?? tz.UTC);
+      if (kDebugMode) {
+        print('[NotificationService] FlutterTimezone failed ($e), fallback to ${match?.name ?? "UTC"} (offset: $offset)');
+      }
     }
 
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
@@ -101,6 +112,17 @@ class NotificationService {
         );
 
     _initialized = true;
+  }
+
+  static tz.Location? _findMatchingLocation(Duration offset) {
+    try {
+      for (final loc in tz.timeZoneDatabase.locations.values) {
+        if (loc.currentTimeZone.offset == offset.inMilliseconds) {
+          return loc;
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<void> requestPermissions() async {
@@ -190,33 +212,48 @@ class NotificationService {
       }
 
       final now = DateTime.now();
-      var when = base;
+      final hour = base.hour;
+      final minute = base.minute;
+      DateTime when;
       DateTimeComponents? match;
       switch (reminder.repeat) {
         case 'daily':
-          while (!when.isAfter(now)) {
-            when = when.add(const Duration(days: 1));
+          when = DateTime(now.year, now.month, now.day, hour, minute);
+          if (!when.isAfter(now)) {
+            when = DateTime(now.year, now.month, now.day + 1, hour, minute);
           }
           match = DateTimeComponents.time;
           break;
         case 'weekly':
-          while (!when.isAfter(now)) {
-            when = when.add(const Duration(days: 7));
+          when = DateTime(now.year, now.month, now.day, hour, minute);
+          while (when.weekday != base.weekday || !when.isAfter(now)) {
+            when = DateTime(when.year, when.month, when.day + 1, hour, minute);
           }
           match = DateTimeComponents.dayOfWeekAndTime;
           break;
         case 'monthly':
-          while (!when.isAfter(now)) {
-            when = DateTime(when.year, when.month + 1, when.day, when.hour, when.minute);
+          when = DateTime(now.year, now.month, base.day, hour, minute);
+          if (!when.isAfter(now)) {
+            when = DateTime(now.year, now.month + 1, base.day, hour, minute);
           }
           match = DateTimeComponents.dayOfMonthAndTime;
           break;
         default:
+          when = base;
           // One-time reminder whose time has passed: nothing to schedule.
           if (!when.isAfter(now)) {
             await cancelReminder(reminder.id);
             return false;
           }
+      }
+
+      if (kDebugMode) {
+        print(
+          '[GodfidentSchedule] Reminder id: ${reminder.id}, title: "${reminder.title}", '
+          'selectedTime: "${reminder.time}", repeat: "${reminder.repeat}", base: $base, '
+          'calculated when: $when, epochMs: ${when.millisecondsSinceEpoch}, '
+          'tz: ${DateTime.now().timeZoneName} (offset: ${DateTime.now().timeZoneOffset})',
+        );
       }
 
       final tone = await RingtoneStore.instance.load(reminder.id);
@@ -397,16 +434,25 @@ class NotificationService {
   }
 
   tz.TZDateTime _nextFocusInstance(int? weekday, int hour, int minute, {int shiftMinutes = 0}) {
-    final now = tz.TZDateTime.now(tz.local);
-    var d = tz.TZDateTime(tz.local, now.year, now.month, now.day, hour, minute).add(Duration(minutes: shiftMinutes));
-    // Find the first instance in the future that falls on [weekday] (any day if null).
-    for (var i = 0; i < 16; i++) {
-      final base = tz.TZDateTime(tz.local, now.year, now.month, now.day + i, hour, minute);
-      d = base.add(Duration(minutes: shiftMinutes));
-      final dayOk = weekday == null || base.weekday == weekday;
-      if (dayOk && d.isAfter(now)) return d;
+    final now = DateTime.now();
+    DateTime target;
+    if (weekday == null) {
+      target = DateTime(now.year, now.month, now.day, hour, minute).add(Duration(minutes: shiftMinutes));
+      if (!target.isAfter(now)) {
+        target = DateTime(now.year, now.month, now.day + 1, hour, minute).add(Duration(minutes: shiftMinutes));
+      }
+    } else {
+      target = DateTime(now.year, now.month, now.day, hour, minute).add(Duration(minutes: shiftMinutes));
+      for (var i = 0; i < 8; i++) {
+        final d = DateTime(now.year, now.month, now.day + i, hour, minute);
+        final shifted = d.add(Duration(minutes: shiftMinutes));
+        if (d.weekday == weekday && shifted.isAfter(now)) {
+          target = shifted;
+          break;
+        }
+      }
     }
-    return d;
+    return tz.TZDateTime.from(target, tz.local);
   }
 
   /// Schedules the ringing alarm (and a quiet 5-minute heads-up) for a
@@ -461,6 +507,14 @@ class NotificationService {
         final slot = wd ?? 0;
         final match = wd == null ? null : DateTimeComponents.dayOfWeekAndTime;
         final first = _nextFocusInstance(wd, f.hour, f.minute);
+        if (kDebugMode) {
+          print(
+            '[GodfidentSchedule] FocusSession id: ${f.id}, title: "${f.displayTitle}", '
+            'hour: ${f.hour}, minute: ${f.minute}, duration: ${f.durationMinutes}, '
+            'days: ${f.days}, slot: $slot, trigger: $first, epochMs: ${first.millisecondsSinceEpoch}, '
+            'tz: ${DateTime.now().timeZoneName} (offset: ${DateTime.now().timeZoneOffset})',
+          );
+        }
         // The ringing itself: native service, keeps ringing until Start / Stop.
         final nativeOk = await NativeAlarm.schedule(
           id: _focusNotifId(f.id, slot),

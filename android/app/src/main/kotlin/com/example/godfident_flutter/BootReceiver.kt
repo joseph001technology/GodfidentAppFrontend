@@ -28,6 +28,10 @@ class BootReceiver : BroadcastReceiver() {
         // Bring the background guardian (and with it every alarm) back first.
         try { Guardian.ensure(context) } catch (_: Exception) {}
 
+        // The floating Godfident Focus button comes back after a restart only if the person turned it on and
+        // Android still allows the overlay. Never throws.
+        try { SosService.restoreIfWanted(context) } catch (_: Throwable) {}
+
         // Periodic check: only protection is re-applied (a Focus session is
         // time-boxed and handled by its own service).
         if (action == ACTION_WATCHDOG) {

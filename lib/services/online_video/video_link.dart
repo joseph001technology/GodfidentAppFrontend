@@ -13,11 +13,12 @@ enum LinkError {
 }
 
 /// A validated link: what is stored, how duplicates are recognised, and the
-/// official embed / preview addresses the platform documents for it.
+/// preview (title / thumbnail) addresses the platform documents for it.
+/// Godfident never plays the video itself: it opens the link in the platform's app or the browser.
 ///
 /// This is plain Dart with no Flutter or network code, so it can be unit tested.
 class ParsedVideoLink {
-  /// The cleaned link that is stored, opened and played (tracking parameters removed).
+  /// The cleaned link that is stored and opened (tracking parameters removed).
   final String url;
 
   /// Same video => same key, however the link was shared (youtu.be/ID, watch?v=ID,
@@ -39,33 +40,6 @@ class ParsedVideoLink {
     this.videoId,
     this.extra,
   });
-
-  /// The platform's official embed page, or null when there is none for this link.
-  /// A video is only called "playable" in-app when this is non-null; otherwise it
-  /// is opened in the platform's app or the browser.
-  String? get embedUrl {
-    final id = videoId;
-    if (id == null) return null;
-    switch (platform) {
-      case VideoPlatform.youtube:
-        // rel=0: only suggest videos from the same channel when it ends. The person
-        // chose this one video; nothing plays after it.
-        return 'https://www.youtube.com/embed/$id?autoplay=1&rel=0&playsinline=1&modestbranding=1';
-      case VideoPlatform.vimeo:
-        final h = extra == null ? '' : '&h=$extra';
-        return 'https://player.vimeo.com/video/$id?autoplay=1$h';
-      case VideoPlatform.instagram:
-        // url is https://www.instagram.com/<reel|p|tv>/<code>/
-        return '${url}embed/';
-      case VideoPlatform.tiktok:
-        return 'https://www.tiktok.com/embed/v2/$id';
-      case VideoPlatform.facebook:
-        // Facebook's official video plugin. Only public videos play.
-        return 'https://www.facebook.com/plugins/video.php?href=${Uri.encodeComponent(url)}&show_text=false&autoplay=true';
-      case VideoPlatform.other:
-        return null;
-    }
-  }
 
   /// A preview picture address that needs no request to look up (YouTube only).
   String? get directThumbnailUrl {

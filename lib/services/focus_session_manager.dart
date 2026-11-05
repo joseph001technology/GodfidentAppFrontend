@@ -200,6 +200,11 @@ class SessionManager {
     bool allowOnlyOverride = false,
     bool block = true,
     String title = '',
+    // [music] false = no calm music starts by itself; [serverRecords] false = no Focus / Prayer session is
+    // created on the server. Both default to the old behaviour. The SOS rescue session turns both off
+    // (discretion and privacy: nothing about an SOS is sent anywhere).
+    bool music = true,
+    bool serverRecords = true,
   }) async {
     if ((await info()).active) {
       return const SessionStart(false, message: 'A session is already running.');
@@ -248,21 +253,23 @@ class SessionManager {
     await _card(endAt: endAt);
 
     // Server records, best effort (the session itself never depends on them).
-    try {
-      final s = await FocusRepository().startSession(purpose: purpose);
-      await p.setInt(_kFocusId, s.id);
-    } catch (_) {}
-    if (purpose == 'prayer' || purpose == 'both') {
+    if (serverRecords) {
       try {
-        final ps = await PrayerRepository().createSession(
-          title: title.isEmpty ? 'Prayer focus' : title,
-          plannedMinutes: minutes,
-        );
-        await p.setInt(_kPrayerId, ps.id);
+        final s = await FocusRepository().startSession(purpose: purpose);
+        await p.setInt(_kFocusId, s.id);
       } catch (_) {}
+      if (purpose == 'prayer' || purpose == 'both') {
+        try {
+          final ps = await PrayerRepository().createSession(
+            title: title.isEmpty ? 'Prayer focus' : title,
+            plannedMinutes: minutes,
+          );
+          await p.setInt(_kPrayerId, ps.id);
+        } catch (_) {}
+      }
     }
     // Calm music for the session (last song played, else the ringtone, else a bundled track).
-    MusicController.instance.startForSession();
+    if (music) MusicController.instance.startForSession();
     _changed();
     return SessionStart(true, blocking: blocking);
   }

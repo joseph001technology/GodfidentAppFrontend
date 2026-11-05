@@ -52,6 +52,11 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- Floating Godfident Focus button: draws ONE small button (and its menu / SOS confirmation) over other apps.
+         A "special" permission: no dialog, the person switches it on in Android's "Display over other
+         apps" screen (Godfident opens it from Profile > Floating Focus button). It is never used to read the screen. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
     <!-- Songs on this phone: Android 13+ uses READ_MEDIA_AUDIO, older versions the storage permission. -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -86,9 +91,9 @@
 
         </activity>
 
-        <!-- Online videos: "Share > Godfident" from Instagram, TikTok, Facebook, YouTube and other apps that
-             share a link as plain text. This is the ONLY share filter. The screenless activity hands the share to
-             MainActivity (whose own filter and launch mode are unchanged). See ShareReceiverActivity.kt. -->
+        <!-- Online videos: "Share > Godfident" from Instagram, TikTok, Facebook, YouTube and other apps that share a
+             link as text. This screenless activity is the ONLY share target (a second filter on MainActivity would
+             list Godfident twice in the share menu); it hands the share to MainActivity. See ShareReceiverActivity.kt. -->
         <activity
             android:name=".ShareReceiverActivity"
             android:exported="true"
@@ -101,15 +106,23 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
         </activity>
 
-        <!-- Online videos: calm single-video viewer (official embed page in a WebView, Back + Open original). -->
-        <activity
-            android:name=".OnlineVideoPlayerActivity"
-            android:exported="false"
-            android:theme="@android:style/Theme.Material.NoActionBar"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|uiMode"
-            android:hardwareAccelerated="true" />
 
         <meta-data
             android:name="flutterEmbedding"
@@ -228,6 +241,17 @@
                 android:value="Shows the running Focus or Prayer session with its countdown" />
         </service>
         <receiver android:name=".SessionEndReceiver" android:exported="false" />
+
+        <!-- The ONE floating Godfident Focus button + its menu / SOS confirmation (system overlay windows).
+             See SosService.kt. Android requires one minimal silent notification while it runs. -->
+        <service
+            android:name=".SosService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Shows the user's floating Godfident Focus button over other apps, with a menu to start a focus session or ask for a confirmed five-minute SOS session" />
+        </service>
 
         <!-- Re-applies protection after a reboot. -->
         <receiver

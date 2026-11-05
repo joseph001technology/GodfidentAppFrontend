@@ -1,6 +1,8 @@
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'focus_blocking_service.dart';
 import 'native_session.dart';
+import 'sos_service.dart';
 import 'website_protection_service.dart';
 
 /// One thing Android needs the user to allow, with a plain-language reason.
@@ -35,6 +37,11 @@ class PermissionsService {
 
   Future<List<PermissionItem>> snapshot() async {
     final audio = await _audioPermission();
+    final hasAutostart = await NativeSession.hasAutostart();
+    final prefs = await SharedPreferences.getInstance();
+    final autostartGranted = prefs.getBool('autostart_configured') ?? false;
+    final maker = await NativeSession.manufacturer();
+
     return [
       PermissionItem(
         id: 'accessibility',
@@ -80,12 +87,23 @@ class PermissionsService {
         granted: await Permission.ignoreBatteryOptimizations.isGranted,
         required: false,
       ),
+      if (hasAutostart)
+        PermissionItem(
+          id: 'autostart',
+          title: 'Auto-start / background activity',
+          why: maker.isNotEmpty
+              ? '$maker devices restrict background apps. Allow Godfident to auto-start so reminders, alarms and Focus sessions work reliably when closed. Android cannot report this setting, so the tick only means you have opened the page.'
+              : 'Many phones (Tecno, Infinix, Xiaomi, Oppo, Vivo, Huawei, Samsung) stop apps that are not open. Allow Godfident to auto-start so your reminders, alarms and Focus work reliably.',
+          feature: 'Reminders & Focus',
+          granted: autostartGranted,
+          required: false,
+        ),
       PermissionItem(
-        id: 'autostart',
-        title: 'Auto-start / background activity',
-        why: 'Many phones (Tecno, Infinix, Xiaomi, Oppo, Vivo, Huawei, Samsung) stop apps that are not open. Allow Godfident to auto-start and run in the background so your reminders, alarms and Focus sessions work without opening the app.',
-        feature: 'Reminders & Focus',
-        granted: false, // Android cannot tell us; the button opens the right page
+        id: 'overlay',
+        title: 'Display over other apps',
+        why: 'Lets Godfident show its small floating Godfident Focus button, its Start Focus / I Need God menu and the "Ready to refocus?" question on top of other apps. It is used for nothing else: it cannot read your screen.',
+        feature: 'Floating Focus button',
+        granted: (await SosService.status()).overlayGranted,
         required: false,
       ),
       PermissionItem(
@@ -126,18 +144,25 @@ class PermissionsService {
       case 'autostart':
         await NativeSession.ensureGuardian();
         final r = await NativeSession.openAutostart();
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool('autostart_configured', true);
+        } catch (_) {}
         final maker = await NativeSession.manufacturer();
         final oppo = ['realme', 'oppo', 'oneplus'].any(maker.contains);
         if (r.level == 0 && oppo) {
           return 'Tap Battery usage (or Power saving), then switch ON: Allow auto launch, Allow background activity, Allow foreground activity. Then lock Godfident in your recent apps.';
         }
         if (r.level == 0) {
-          return 'Opened Godfident\u2019s App info. Open Battery (or Battery usage) and choose Unrestricted. Your phone keeps auto-start inside its own Phone Manager / Security app.';
+          return 'Opened Godfident\u2019s App info. Open Battery (or Battery usage) and choose Unrestricted.';
         }
         if (r.level == 1) {
-          return 'Your phone has no separate auto-start page. In this list choose All apps \u2192 Godfident \u2192 Don\u2019t optimise (or Unrestricted).';
+          return 'In this list choose All apps \u2192 Godfident \u2192 Don\u2019t optimise (or Unrestricted).';
         }
         return 'Find Godfident in the list and switch it ON.';
+      case 'overlay':
+        await SosService.requestOverlayPermission();
+        break;
       case 'audio':
         final p = await _audioPermission();
         final s = await p.request();

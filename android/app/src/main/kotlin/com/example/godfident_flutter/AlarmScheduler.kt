@@ -32,12 +32,17 @@ object AlarmScheduler {
     /** Id of the one-shot copy used for snoozes and catch-up rings (never collides with a real alarm id). */
     fun derivedId(id: Int): Int = 1_500_000_000 + (Math.abs(id.toLong()) % 100_000_000L).toInt()
 
-    /** Next occurrence after [t]. repeatMs == -1 means "monthly". */
+    /** Next occurrence after [t]. repeatMs == -1 means "monthly". Anchored to local calendar. */
     private fun advance(t: Long, repeatMs: Long): Long {
-        if (repeatMs > 0) return t + repeatMs
+        if (repeatMs == 0L) return t
         val cal = java.util.Calendar.getInstance()
         cal.timeInMillis = t
-        cal.add(java.util.Calendar.MONTH, 1)
+        when (repeatMs) {
+            86_400_000L -> cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+            7 * 86_400_000L -> cal.add(java.util.Calendar.WEEK_OF_YEAR, 1)
+            -1L -> cal.add(java.util.Calendar.MONTH, 1)
+            else -> return t + repeatMs
+        }
         return cal.timeInMillis
     }
 
@@ -52,13 +57,14 @@ object AlarmScheduler {
         val maxSeconds: Int,
         val startLabel: String, // "" = no Start button
         val ring: Boolean = true, // false = a normal notification (reminder), true = ringing alarm
-        val skipKey: String = "" // Flutter pref holding a yyyy-MM-dd; if it equals today the alarm stays silent
+        val skipKey: String = "", // Flutter pref holding a yyyy-MM-dd; if it equals today the alarm stays silent
+        var lastFiredMs: Long = 0L
     ) {
         fun toJson() = JSONObject().apply {
             put("id", id); put("when", whenMs); put("repeat", repeatMs)
             put("title", title); put("body", body); put("route", route)
             put("sound", soundUri); put("max", maxSeconds); put("start", startLabel)
-            put("ring", ring); put("skip", skipKey)
+            put("ring", ring); put("skip", skipKey); put("lastFired", lastFiredMs)
         }
 
         companion object {
@@ -66,10 +72,24 @@ object AlarmScheduler {
                 o.getInt("id"), o.getLong("when"), o.optLong("repeat", 0),
                 o.optString("title"), o.optString("body"), o.optString("route"),
                 o.optString("sound"), o.optInt("max", 60), o.optString("start"),
-                o.optBoolean("ring", true), o.optString("skip")
+                o.optBoolean("ring", true), o.optString("skip"),
+                o.optLong("lastFired", 0L)
             )
         }
     }
+
+    /** An alarm that Android delivered more than this much after its time says when it was really due. */
+    const val LATE_NOTE_AFTER_MS = 2L * 60L * 1000L
+
+    /** " (due at 6:30 PM)": added to a late alarm so a delayed ring is never mistaken for a wrong time. */
+    fun dueNote(whenMs: Long): String =
+        " (due at " + java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(whenMs)) + ")"
+
+    /** [a] with [note] added to its text (the stored alarm is not changed). */
+    fun withNote(a: Alarm, note: String) = Alarm(
+        a.id, a.whenMs, a.repeatMs, a.title, a.body + note, a.route, a.soundUri, a.maxSeconds,
+        a.startLabel, a.ring, a.skipKey, a.lastFiredMs
+    )
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -111,6 +131,7 @@ object AlarmScheduler {
         val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pi = pending(c, alarm.id)
         val canExact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+        android.util.Log.d("GodfidentAlarm", "[AlarmScheduler] arming id=${alarm.id}, whenMs=${alarm.whenMs} (${java.util.Date(alarm.whenMs)}), repeatMs=${alarm.repeatMs}, canExact=$canExact")
         try {
             if (canExact) {
                 // setAlarmClock is exempt from Doze and from background-start limits.
@@ -121,6 +142,7 @@ object AlarmScheduler {
                 )
                 am.setAlarmClock(AlarmManager.AlarmClockInfo(alarm.whenMs, show), pi)
             } else {
+                android.util.Log.w("GodfidentAlarm", "[AlarmScheduler] Exact alarm permission not granted, using setAndAllowWhileIdle for id=${alarm.id}")
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alarm.whenMs, pi)
             }
         } catch (_: SecurityException) {
@@ -142,12 +164,13 @@ object AlarmScheduler {
      *  - an hour or more late    -> a "missed" notification (name + what it was for)
      * Repeating alarms are moved on to their next future time either way.
      */
-    fun rearmAll(c: Context, graceMs: Long = 0L) {
+    fun rearmAll(c: Context, graceMs: Long = 10 * 60_000L) {
         val now = System.currentTimeMillis()
         val keep = mutableListOf<Alarm>()
         val late = mutableListOf<Pair<Alarm, Long>>()
         for (a in load(c)) {
-            if (a.whenMs > now - graceMs) {
+            // If already fired within the last 30 minutes, or scheduled in future (with grace window)
+            if (a.whenMs > now - graceMs || (a.lastFiredMs > 0 && now - a.lastFiredMs < 30 * 60_000L)) {
                 keep.add(a)
                 arm(c, a)
                 continue
@@ -159,7 +182,7 @@ object AlarmScheduler {
                 var next = advance(t, a.repeatMs)
                 while (next <= now) { t = next; next = advance(t, a.repeatMs) }
                 missedAt = t
-                val moved = Alarm(a.id, next, a.repeatMs, a.title, a.body, a.route, a.soundUri, a.maxSeconds, a.startLabel, a.ring, a.skipKey)
+                val moved = Alarm(a.id, next, a.repeatMs, a.title, a.body, a.route, a.soundUri, a.maxSeconds, a.startLabel, a.ring, a.skipKey, a.lastFiredMs)
                 keep.add(moved)
                 arm(c, moved)
             } else {
@@ -192,7 +215,8 @@ object AlarmScheduler {
         if (now - missedAt < CATCHUP_WINDOW_MS) {
             // Re-schedule as a normal alarm a few seconds from now: an alarm-clock
             // alarm may start the sound service even straight after boot.
-            schedule(c, Alarm(derivedId(a.id), now + 4000L, 0L, a.title, a.body, a.route, a.soundUri, a.maxSeconds, a.startLabel, a.ring, a.skipKey))
+            // The phone was off / Godfident was stopped at the alarm time: ring now, but say when it was due.
+            schedule(c, Alarm(derivedId(a.id), now + 4000L, 0L, a.title, a.body + dueNote(missedAt), a.route, a.soundUri, a.maxSeconds, a.startLabel, a.ring, a.skipKey))
         } else {
             AlarmRingService.handleMissed(c, a, missedAt)
         }
@@ -208,6 +232,7 @@ object AlarmScheduler {
     fun onFired(c: Context, id: Int) {
         val list = load(c)
         val a = list.firstOrNull { it.id == id } ?: return
+        a.lastFiredMs = System.currentTimeMillis()
         if (a.repeatMs != 0L) {
             val now = System.currentTimeMillis()
             while (a.whenMs <= now) a.whenMs = advance(a.whenMs, a.repeatMs)
@@ -219,3 +244,4 @@ object AlarmScheduler {
         }
     }
 }
+

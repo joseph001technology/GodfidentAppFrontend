@@ -4,6 +4,7 @@ import android.app.AppOpsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -45,11 +46,19 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try { ServiceHealth.install(this) } catch (_: Throwable) {} // remembers crashes (ServiceHealth.kt)
         consumeBlockedAppExtra(intent)
         consumeAlarmRoute(intent)
         consumeRedirect(intent)
         // Start (or re-arm) everything that keeps reminders and Focus sessions alive in the background.
         try { Guardian.ensure(this) } catch (_: Exception) {}
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Back from Android's overlay-permission screen (or any other): start / repair the floating Godfident
+        // Focus button if the person has turned it on. Never throws.
+        try { SosService.restoreIfWanted(this) } catch (_: Throwable) {}
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -122,6 +131,9 @@ class MainActivity : AudioServiceActivity() {
 
         // Online videos: saved links (local database), Android share intake, in-app viewer launcher.
         flutterEngine.plugins.add(OnlineVideoPlugin())
+
+        // Floating Godfident Focus button (Start Focus / SOS) and the confirmed-SOS hand-off (own channel `com.godfident/sos`).
+        flutterEngine.plugins.add(SosPlugin())
 
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         channel = ch
@@ -207,6 +219,9 @@ class MainActivity : AudioServiceActivity() {
                 }
 
                 "getSdkInt" -> result.success(Build.VERSION.SDK_INT)
+
+                // Why did protection stop? Crash / force-stop evidence kept on the phone (ServiceHealth.kt).
+                "serviceHealth" -> result.success(ServiceHealth.report(this))
 
                 // ───── ringing alarms (reminder alarms, pre-set Focus sessions) ─────
                 "scheduleAlarm" -> {
@@ -383,6 +398,7 @@ class MainActivity : AudioServiceActivity() {
                     result.success(true)
                 }
                 "guardianEnabled" -> result.success(Guardian.isEnabled(this))
+                "hasAutostartSettings" -> result.success(hasAutostartSettings())
                 "openAutostartSettings" -> result.success(openAutostartSettings())
                 "openWellbeing" -> result.success(openWellbeing())
                 "manufacturer" -> result.success(Build.MANUFACTURER.lowercase())
@@ -455,39 +471,56 @@ class MainActivity : AudioServiceActivity() {
      * optimisation list, 0 = Godfident's App info page (Realme / Oppo: Battery usage
      * there holds "Allow auto launch" and "Allow background activity").
      */
+    private val autostartCandidates = listOf(
+        // Realme / Oppo / OnePlus (ColorOS, realme UI)
+        "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+        "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
+        "com.oplus.battery" to "com.oplus.startupapp.view.StartupAppListActivity",
+        "com.oplus.battery" to "com.oplus.battery.startupapp.StartupAppListActivity",
+        "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+        "com.oplus.battery" to "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity",
+        // Xiaomi / Redmi / Poco
+        "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+        // Tecno / Infinix / itel (Transsion)
+        "com.transsion.phonemaster" to "com.cyin.himgr.autostart.AutoStartActivity",
+        "com.transsion.phonemaster" to "com.cyin.himgr.whitelist.view.WhiteListActivity",
+        "com.transsion.phonemaster" to "com.transsion.phonemaster.MainActivity",
+        // Vivo / iQOO
+        "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+        "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.PurviewTabActivity",
+        "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+        "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+        // Huawei / Honor
+        "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+        "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+        "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+        // Samsung
+        "com.samsung.android.lool" to "com.samsung.android.sm.ui.battery.BatteryActivity",
+        "com.samsung.android.sm_cn" to "com.samsung.android.sm.ui.battery.BatteryActivity",
+        // Asus / LeEco
+        "com.asus.mobilemanager" to "com.asus.mobilemanager.autostart.AutoStartActivity",
+        "com.asus.mobilemanager" to "com.asus.mobilemanager.powersaver.PowerSaverSettings",
+        "com.letv.android.letvsafe" to "com.letv.android.letvsafe.AutobootManageActivity"
+    )
+
+    /** True only if this specific device actually has a recognized OEM autostart activity. */
+    private fun hasAutostartSettings(): Boolean {
+        for ((pkg, cls) in autostartCandidates) {
+            val i = Intent().setClassName(pkg, cls)
+            if (packageManager.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                return true
+            }
+        }
+        return findStartupScreen() != null
+    }
+
+    /**
+     * Opens the page where this phone lets an app start by itself / run in the background.
+     * Returns "<code>|<screen>": code 2 = the maker's own page, 1 = Android's battery
+     * optimisation list, 0 = Godfident's App info page.
+     */
     private fun openAutostartSettings(): String {
-        val candidates = listOf(
-            // Realme / Oppo / OnePlus (ColorOS, realme UI)
-            "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
-            "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
-            "com.oplus.battery" to "com.oplus.startupapp.view.StartupAppListActivity",
-            "com.oplus.battery" to "com.oplus.battery.startupapp.StartupAppListActivity",
-            "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
-            "com.oplus.battery" to "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity",
-            // Xiaomi / Redmi / Poco
-            "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
-            // Tecno / Infinix / itel (Transsion)
-            "com.transsion.phonemaster" to "com.cyin.himgr.autostart.AutoStartActivity",
-            "com.transsion.phonemaster" to "com.cyin.himgr.whitelist.view.WhiteListActivity",
-            "com.transsion.phonemaster" to "com.transsion.phonemaster.MainActivity",
-            // Vivo / iQOO
-            "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
-            "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.PurviewTabActivity",
-            "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
-            "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
-            // Huawei / Honor
-            "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
-            "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
-            "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
-            // Samsung
-            "com.samsung.android.lool" to "com.samsung.android.sm.ui.battery.BatteryActivity",
-            "com.samsung.android.sm_cn" to "com.samsung.android.sm.ui.battery.BatteryActivity",
-            // Asus / LeEco
-            "com.asus.mobilemanager" to "com.asus.mobilemanager.autostart.AutoStartActivity",
-            "com.asus.mobilemanager" to "com.asus.mobilemanager.powersaver.PowerSaverSettings",
-            "com.letv.android.letvsafe" to "com.letv.android.letvsafe.AutobootManageActivity"
-        )
-        for ((pkg, cls) in candidates) {
+        for ((pkg, cls) in autostartCandidates) {
             if (tryStart(Intent().setClassName(pkg, cls))) return "2|$pkg/$cls"
         }
         // Not in the fixed list (new phone or new software version): search the phone's own apps.
@@ -495,10 +528,13 @@ class MainActivity : AudioServiceActivity() {
 
         val appInfo = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
         if (isOppoFamily()) {
-            // Realme / Oppo / OnePlus: the toggles are inside App info > Battery usage. The plain
-            // battery-optimisation list does NOT contain them, so go to App info instead.
             tryStart(appInfo)
             return "0|appinfo"
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
+            val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+            if (tryStart(req)) return "1|battery_request"
         }
         if (tryStart(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) return "1|battery"
         tryStart(appInfo)

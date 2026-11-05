@@ -17,11 +17,13 @@ class ShareReceiverActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
-            if (intent?.action == Intent.ACTION_SEND) {
+            val act = intent?.action
+            if (act == Intent.ACTION_SEND || act == Intent.ACTION_SEND_MULTIPLE) {
                 val fwd = Intent(intent)
                 fwd.component = ComponentName(this, MainActivity::class.java)
-                // Fresh flags: only what is needed to reach the running (or start a new) MainActivity.
-                fwd.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                fwd.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                intent.clipData?.let { fwd.clipData = it }
+                fwd.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 startActivity(fwd)
             }
         } catch (_: Exception) {

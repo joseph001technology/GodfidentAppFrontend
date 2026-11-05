@@ -12,30 +12,49 @@ import 'providers/restriction_provider.dart';
 import 'providers/scheduled_focus_provider.dart';
 import 'services/native_alarm.dart';
 import 'services/native_session.dart';
+import 'services/sos_session.dart';
 import 'services/prayer_notifications.dart';
 import 'services/theme_controller.dart';
 import 'services/focus_session_manager.dart';
 import 'providers/online_video_provider.dart';
 import 'services/online_video/online_share_handler.dart';
+import 'services/video/blocked_redirect_guard.dart';
 
 /// Opens the page a reminder points to. Routes carrying `focus=1` first start a
 /// quick normal Focus session (reading -> Bible tab, both -> Home).
 Future<void> handleReminderRoute(GoRouter router, String route) async {
+  // Floating Godfident Focus button -> "I Need God (SOS)" (or its "tap to continue"): open the SOS screen.
+  // Handled BEFORE anything else so it never silences an alarm. The screen itself decides whether a confirmed
+  // start is waiting; opening this route alone never starts a session.
+  if (route == '/sos') {
+    SosSession.instance.nativeLaunchRequested();
+    router.go('/sos');
+    return;
+  }
+  // Floating Godfident Focus button -> "Start Focus": open the normal Focus screen, where the duration and
+  // purpose are chosen as always. This route starts NOTHING by itself and never becomes an SOS session; if a
+  // session is already running the Focus screen simply shows it. Also handled before anything that stops an alarm.
+  if (route == '/focus-open') {
+    router.go('/focus');
+    return;
+  }
   try {
     NativeAlarm.stopSound();
   } catch (_) {}
   // A blocked website / word was closed: point the person back to God's Word.
   if (route == '/blocked-redirect') {
+    // Several blocks in a row must not stack several players (Back would then have to be pressed
+    // once per player). The check is made BEFORE the first await so two requests cannot both pass.
+    if (!BlockedRedirectGuard.tryBegin()) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       final hasRules = prefs.getBool('has_rules') ?? false;
       // Show one of the person's own videos. If there is none, the player hands
-      // over to the old destination (Rules or Bible). Never open two players.
-      final here = router.routerDelegate.currentConfiguration.uri.path;
-      if (!here.startsWith('/video-player')) {
-        router.push('/video-player/random?fallback=${hasRules ? 'rules' : 'bible'}');
-      }
-    } catch (_) {}
+      // over to the old destination (Rules or Bible).
+      router.push('/video-player/random?fallback=${hasRules ? 'rules' : 'bible'}');
+    } catch (_) {
+      BlockedRedirectGuard.cancelBegin();
+    }
     return;
   }
   try {
@@ -244,6 +263,8 @@ class _SessionKeeperState extends ConsumerState<_SessionKeeper> with WidgetsBind
         ref.read(restrictedSitesProvider.notifier).load();
         ref.read(restrictedAppsProvider.notifier).load();
         ref.read(scheduledFocusProvider.notifier).load();
+        // A link shared while signed out has been waiting: save it to this account now.
+        _share?.consume();
       }
     });
     return widget.child;

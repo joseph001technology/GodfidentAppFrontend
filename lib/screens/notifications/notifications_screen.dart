@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import '../../core/theme.dart';
 import '../../models/notification.dart';
 import '../../providers/remaining_providers.dart';
+import '../../services/online_video/share_notice.dart';
 import '../../widgets/common/app_widgets.dart';
 
 class NotificationsScreen extends ConsumerWidget {
@@ -23,7 +24,10 @@ class NotificationsScreen extends ConsumerWidget {
           ),
         ],
       ),
-      body: RefreshIndicator(
+      body: Column(children: [
+        // Why shared links are still waiting: shown once per "went online", never as a repeating pop-up.
+        const _ShareNoticeBanner(),
+        Expanded(child: RefreshIndicator(
         color: AppTheme.gold,
         onRefresh: () => ref.read(notificationsProvider.notifier).load(),
         child: notifsAsync.when(
@@ -48,7 +52,45 @@ class NotificationsScreen extends ConsumerWidget {
             );
           },
         ),
+      )),
+      ]),
+    );
+  }
+}
+
+/// The one-time line about shared links that are still waiting (see [ShareNotice]).
+class _ShareNoticeBanner extends StatefulWidget {
+  const _ShareNoticeBanner();
+  @override
+  State<_ShareNoticeBanner> createState() => _ShareNoticeBannerState();
+}
+
+class _ShareNoticeBannerState extends State<_ShareNoticeBanner> {
+  String? _text = ShareNotice.instance.consume();
+
+  @override
+  Widget build(BuildContext context) {
+    final t = _text;
+    if (t == null) return const SizedBox.shrink();
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+      padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+      decoration: BoxDecoration(
+        color: AppTheme.navySurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppTheme.navyOutline),
       ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(Icons.link_rounded, size: 20, color: AppTheme.gold),
+        const SizedBox(width: 10),
+        Expanded(child: Text(t, style: TextStyle(fontSize: 13, height: 1.35, color: AppTheme.textSecondary))),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.close, size: 18),
+          onPressed: () => setState(() => _text = null),
+        ),
+      ]),
     );
   }
 }

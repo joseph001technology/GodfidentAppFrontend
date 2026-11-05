@@ -8,13 +8,22 @@ import '../../models/local_video.dart';
 import '../../providers/video_provider.dart';
 import '../../services/video/video_folder_gateway.dart';
 import '../../services/video/video_library_store.dart';
+import 'online_video_library_screen.dart';
 import 'video_thumbnail.dart';
 
-/// Videos: the clips Godfident shows when you try to open something blocked.
-/// They live in Movies/Godfident on this phone (visible in Gallery) and are
-/// never uploaded anywhere.
+/// Videos, in two sections:
+///  - On this phone: the clips Godfident shows when you try to open something blocked.
+///    They live in Movies/Godfident on this phone (visible in Gallery) and are never uploaded anywhere.
+///  - Online: links saved from Instagram, TikTok, Facebook, YouTube ... (see [OnlineVideoLibraryScreen]).
 class VideoLibraryScreen extends ConsumerStatefulWidget {
-  const VideoLibraryScreen({super.key});
+  /// 0 = On this phone, 1 = Online.
+  final int initialTab;
+
+  /// Set when opened right after a link was saved from the share menu.
+  final String? addedId;
+  final bool wasDuplicate;
+
+  const VideoLibraryScreen({super.key, this.initialTab = 0, this.addedId, this.wasDuplicate = false});
 
   @override
   ConsumerState<VideoLibraryScreen> createState() => _VideoLibraryScreenState();
@@ -24,6 +33,11 @@ class _VideoLibraryScreenState extends ConsumerState<VideoLibraryScreen> {
   LibraryState? _state;
   bool _busy = true;
   String? _note;
+
+  late int _tab = widget.initialTab;
+
+  /// The Online section is built the first time it is shown, so opening Videos never contacts the server by itself.
+  late bool _onlineSeen = widget.initialTab == 1;
 
   VideoLibraryStore get _store => ref.read(videoLibraryStoreProvider);
 
@@ -188,25 +202,54 @@ class _VideoLibraryScreenState extends ConsumerState<VideoLibraryScreen> {
         foregroundColor: AppTheme.inkNavy,
         elevation: 0,
         actions: [
-          // Saved links to videos on Instagram / TikTok / Facebook / YouTube: a separate section.
-          IconButton(
-            tooltip: 'Online videos',
-            icon: const Icon(Icons.cloud_outlined),
-            onPressed: () => context.push('/online-videos'),
-          ),
-          if (s?.folder.connected == true)
+          if (_tab == 0 && s?.folder.connected == true)
             IconButton(
               tooltip: 'Refresh',
               icon: const Icon(Icons.refresh),
               onPressed: _busy ? null : () => _load(recheck: true),
             ),
         ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(48),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Row(children: [
+              _sectionChip('On this phone', Icons.smartphone_outlined, 0),
+              const SizedBox(width: 8),
+              _sectionChip('Online', Icons.cloud_outlined, 1),
+            ]),
+          ),
+        ),
       ),
-      body: s == null
-          ? const Center(child: CircularProgressIndicator())
-          : !s.folder.connected
-              ? _connectView(s.folder)
-              : _libraryView(s),
+      // Both sections stay alive once opened, so switching back and forth costs nothing.
+      body: IndexedStack(index: _tab, children: [
+        s == null
+            ? const Center(child: CircularProgressIndicator())
+            : !s.folder.connected
+                ? _connectView(s.folder)
+                : _libraryView(s),
+        _onlineSeen
+            ? OnlineVideoLibraryScreen(embedded: true, addedId: widget.addedId, wasDuplicate: widget.wasDuplicate)
+            : const SizedBox.shrink(),
+      ]),
+    );
+  }
+
+  Widget _sectionChip(String label, IconData icon, int index) {
+    final selected = _tab == index;
+    return ChoiceChip(
+      avatar: Icon(icon, size: 16, color: selected ? AppTheme.inkNavy : AppTheme.textSecondary),
+      label: Text(label),
+      selected: selected,
+      showCheckmark: false,
+      selectedColor: AppTheme.goldLight,
+      backgroundColor: AppTheme.navySurface,
+      side: BorderSide(color: selected ? AppTheme.goldLight : AppTheme.navyOutline),
+      labelStyle: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: selected ? AppTheme.inkNavy : AppTheme.textPrimary),
+      onSelected: (_) => setState(() {
+        _tab = index;
+        if (index == 1) _onlineSeen = true;
+      }),
     );
   }
 

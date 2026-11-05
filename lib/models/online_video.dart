@@ -1,9 +1,13 @@
 /// Online Videos: links to videos that stay on their own platform.
 ///
 /// Nothing here is a video file. A saved entry is only a reference (the link,
-/// the platform, a title and a thumbnail address when one is known). The
-/// library lives in a local database on the phone and is never sent to the
-/// Godfident server.
+/// the platform, a title and a thumbnail address when one is known).
+///
+/// WHERE THINGS LIVE
+///  - The Godfident server (Django/PostgreSQL) is the source of truth for the link, its platform,
+///    the collection it is in, when it was saved and a title the person typed. Each belongs to one account.
+///  - The phone keeps a cache of those records plus the things that can be looked up again:
+///    the platform's title and the thumbnail (see LinkMetadataService / OnlineThumbnailCache).
 library;
 
 /// Where a saved link comes from. Detected from the link's address.
@@ -132,7 +136,7 @@ class OnlineCollection {
       );
 }
 
-/// One page of saved videos read from the local database.
+/// One page of saved videos.
 class VideoPage {
   final List<OnlineVideo> items;
   final bool hasMore;
@@ -140,5 +144,89 @@ class VideoPage {
   /// How many videos match the current filter in total (not just this page).
   final int total;
 
-  const VideoPage({this.items = const [], this.hasMore = false, this.total = 0});
+  /// The server could not be reached, so this page came from the copy kept on the phone.
+  final bool fromCache;
+
+  const VideoPage({this.items = const [], this.hasMore = false, this.total = 0, this.fromCache = false});
+}
+
+/// A saved link as the Godfident server describes it. [titleHint] / [thumbHint] never come
+/// from the server: they are what the phone already knew when saving (the share's subject,
+/// YouTube's predictable thumbnail address) and are used only to fill the local cache.
+class RemoteVideo {
+  final String id;
+  final String url;
+  final VideoPlatform platform;
+  final String key;
+  final String? collectionId;
+
+  /// The title the person typed ('' / null = none).
+  final String? customTitle;
+  final DateTime createdAt;
+  final String? titleHint;
+  final String? thumbHint;
+
+  const RemoteVideo({
+    required this.id,
+    required this.url,
+    required this.platform,
+    required this.key,
+    this.collectionId,
+    this.customTitle,
+    required this.createdAt,
+    this.titleHint,
+    this.thumbHint,
+  });
+
+  factory RemoteVideo.fromJson(Map<String, dynamic> j) => RemoteVideo(
+        id: j['id'] as String,
+        url: j['url'] as String,
+        platform: VideoPlatform.fromId(j['platform'] as String?),
+        key: (j['dedupe_key'] as String?) ?? '',
+        collectionId: j['collection'] as String?,
+        customTitle: j['custom_title'] as String?,
+        createdAt: DateTime.tryParse((j['created_at'] as String?) ?? '') ?? DateTime.now(),
+      );
+
+  RemoteVideo withHints({String? titleHint, String? thumbHint}) => RemoteVideo(
+        id: id,
+        url: url,
+        platform: platform,
+        key: key,
+        collectionId: collectionId,
+        customTitle: customTitle,
+        createdAt: createdAt,
+        titleHint: titleHint,
+        thumbHint: thumbHint,
+      );
+
+  /// For the method channel (the phone's local cache).
+  Map<String, Object?> toMap() => {
+        'id': id,
+        'url': url,
+        'key': key,
+        'platform': platform.id,
+        'collectionId': collectionId,
+        'customTitle': customTitle,
+        'addedAt': createdAt.millisecondsSinceEpoch,
+        'titleHint': titleHint,
+        'thumbHint': thumbHint,
+      };
+}
+
+/// One page of the server's answer.
+class RemotePage {
+  final List<RemoteVideo> items;
+
+  /// How many videos match in total.
+  final int count;
+  const RemotePage({this.items = const [], this.count = 0});
+}
+
+/// The server's collections with the two numbers the filter chips show.
+class RemoteCollections {
+  final List<OnlineCollection> collections;
+  final int total;
+  final int unsorted;
+  const RemoteCollections({this.collections = const [], this.total = 0, this.unsorted = 0});
 }

@@ -168,8 +168,7 @@ class _OnlineVideoCardState extends ConsumerState<OnlineVideoCard> {
                   icon: const Icon(Icons.more_vert, color: Colors.white),
                   onSelected: widget.onMenu,
                   itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'open', child: Text('Watch')),
-                    PopupMenuItem(value: 'original', child: Text('Open original')),
+                    PopupMenuItem(value: 'open', child: Text('Open in app')),
                     PopupMenuItem(value: 'move', child: Text('Move to collection…')),
                     PopupMenuItem(value: 'rename', child: Text('Rename')),
                     PopupMenuItem(value: 'refresh', child: Text('Refresh preview')),

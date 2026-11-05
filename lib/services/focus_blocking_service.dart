@@ -222,6 +222,18 @@ class FocusBlockingService {
     } on PlatformException {/* ignore */}
   }
 
+  /// Why protection may have stopped: the last crash and the exit reasons Android recorded for Godfident
+  /// (see ServiceHealth.kt). Empty map when unavailable. Nothing here leaves the phone.
+  Future<Map<String, dynamic>> serviceHealth() async {
+    if (!_supported) return const {};
+    try {
+      final r = await _channel.invokeMethod<Map<Object?, Object?>>('serviceHealth');
+      return r?.map((k, v) => MapEntry(k.toString(), v)) ?? const {};
+    } on PlatformException {
+      return const {};
+    }
+  }
+
   Future<int> sdkInt() async {
     if (!_supported) return 0;
     try {

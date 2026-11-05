@@ -1,28 +1,34 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../core/theme.dart';
 import '../../models/online_video.dart';
 import '../../providers/online_video_provider.dart';
+import '../../services/online_video/online_video_gateway.dart';
 import '../../services/online_video/online_video_store.dart';
-import '../../services/online_video/video_link.dart';
 import 'online_video_card.dart';
 
 /// Online videos: links to Christian videos saved from Instagram, TikTok, Facebook,
 /// YouTube and others. They stay on their own platform - Godfident stores only the
-/// link (in a database on this phone, never on the Godfident server) and shows them
-/// as a calm gallery. There is no feed, no suggestions and nothing plays by itself
-/// after the video the person chose.
+/// link (on the person's Godfident account, so it is there after a reinstall or on
+/// another phone) and shows them as a calm gallery. There is no feed, no suggestions
+/// and nothing plays by itself.
 ///
-/// The clips stored ON the phone are a separate section: Videos (/videos).
+/// Choosing a video opens it in its own app (Instagram, YouTube, Facebook ...), or in
+/// the browser when that app is not installed. Godfident never plays it inside itself.
+///
+/// This is the "Online" tab of Videos ([VideoLibraryScreen]); the clips stored ON the
+/// phone are the other tab.
 class OnlineVideoLibraryScreen extends ConsumerStatefulWidget {
   /// Set when opened right after a link was saved from the share menu.
   final String? addedId;
   final bool wasDuplicate;
 
-  const OnlineVideoLibraryScreen({super.key, this.addedId, this.wasDuplicate = false});
+  /// Shown inside the Videos screen (which provides the title bar) instead of as a page of its own.
+  final bool embedded;
+
+  const OnlineVideoLibraryScreen({super.key, this.addedId, this.wasDuplicate = false, this.embedded = false});
 
   @override
   ConsumerState<OnlineVideoLibraryScreen> createState() => _OnlineVideoLibraryScreenState();
@@ -39,7 +45,8 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
     WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_onScroll);
     Future.microtask(() async {
-      await _ctrl.init();
+      // Opened by a share: the new link was saved a moment ago, so read the list again.
+      await _ctrl.init(force: widget.addedId != null);
       if (!mounted) return;
       final id = widget.addedId;
       if (id != null) {
@@ -79,36 +86,23 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
 
   // ------------------------------------------------------------------ opening
 
+  /// Opens the video where it lives: the platform's own app, or the browser if that app is not installed.
+  /// Godfident never plays it inside itself (no WebView, no downloading).
   Future<void> _open(OnlineVideo v) async {
     final gw = ref.read(onlineVideoGatewayProvider);
-    // Playing needs internet. Asked at the moment of playing, not from a stale value.
+    // Playing needs internet. Asked at the moment of opening, not from a stale value.
     if (!await gw.isOnline()) {
       _say('An internet connection is required to play online videos. Your saved videos are still here.');
       return;
     }
-    // In-app playback only where the platform documents an embed for this link.
-    final embed = VideoLinkParser.parse(v.url).link?.embedUrl;
-    if (embed != null) {
-      final ok = await gw.play(
-        embedUrl: embed,
-        originalUrl: v.url,
-        title: v.displayTitle,
-        platform: v.platform.label,
-      );
-      if (ok) return;
+    switch (await gw.openExternal(v.url)) {
+      case OpenResult.app:
+        break; // the platform's app is showing it
+      case OpenResult.browser:
+        _say('${v.platform.label} is not installed, so the video opened in your browser.');
+      case OpenResult.failed:
+        _say("Couldn't open this link. It may have been removed, or no app can open it.");
     }
-    await _openOriginal(v, because: embed == null ? "This one can't play inside Godfident." : null);
-  }
-
-  Future<void> _openOriginal(OnlineVideo v, {String? because}) async {
-    final gw = ref.read(onlineVideoGatewayProvider);
-    if (!await gw.isOnline()) {
-      _say('An internet connection is required to play online videos. Your saved videos are still here.');
-      return;
-    }
-    if (because != null) _say('$because Opening it in ${v.platform.label}.');
-    final ok = await gw.openExternal(v.url);
-    if (!ok) _say("Couldn't open this link. It may have been removed, or no app can open it.");
   }
 
   // ------------------------------------------------------------------ menu
@@ -117,8 +111,6 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
     switch (action) {
       case 'open':
         await _open(v);
-      case 'original':
-        await _openOriginal(v);
       case 'move':
         await _collectionSheet(v, title: 'Move to a collection');
       case 'rename':
@@ -131,8 +123,7 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
         }
       case 'remove':
         if (await _confirm('Remove this video?', 'Only the saved link is removed from Godfident. The video stays where it is online.', 'Remove')) {
-          await _ctrl.remove(v.id);
-          _say('Removed.');
+          if (await _ctrl.remove(v.id)) _say('Removed.');
         }
     }
   }
@@ -279,8 +270,7 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
                   trailing: Text('${c.count}', style: TextStyle(color: AppTheme.textMuted)),
                   onTap: () async {
                     Navigator.pop(ctx);
-                    await _ctrl.move(v.id, c.id);
-                    _say('Added to ${c.name}.');
+                    if (await _ctrl.move(v.id, c.id)) _say('Added to ${c.name}.');
                   },
                 ),
               if (v.collectionId != null)
@@ -301,13 +291,9 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
                   final name = await _askText('New collection', hint: 'e.g. Sermons, Worship, Testimonies', action: 'Create');
                   if (name == null || name.trim().isEmpty) return;
                   final made = await _ctrl.createCollection(name);
-                  if (made == null) {
-                    _say('Could not create that collection.');
-                    return;
-                  }
+                  if (made == null) return; // the reason was shown
                   if (ctx.mounted) Navigator.pop(ctx);
-                  await _ctrl.move(v.id, made.id);
-                  _say('Added to ${made.name}.');
+                  if (await _ctrl.move(v.id, made.id)) _say('Added to ${made.name}.');
                 },
               ),
               Align(
@@ -341,8 +327,8 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
     if (act == 'rename') {
       final name = await _askText('Rename collection', initial: c.name);
       if (name != null && name.trim().isNotEmpty) {
-        final ok = await _ctrl.renameCollection(c.id, name);
-        if (!ok) _say('A collection with that name already exists.');
+        final problem = await _ctrl.renameCollection(c.id, name);
+        if (problem != null && problem.isNotEmpty) _say(problem);
       }
     } else if (act == 'delete') {
       if (await _confirm('Delete "${c.name}"?', 'The videos stay in your Online videos. Only the collection is removed.', 'Delete')) {
@@ -356,38 +342,41 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
   @override
   Widget build(BuildContext context) {
     final st = ref.watch(onlineLibraryProvider);
+    // Offline / signed-out / server messages from the controller (one snackbar per message).
+    ref.listen<LibraryNotice?>(onlineLibraryProvider.select((x) => x.notice), (prev, next) {
+      if (next != null && next.seq != prev?.seq) _say(next.text);
+    });
+    final body = Column(children: [
+      if (!st.online) _offlineBanner() else if (st.fromCache) _cacheBanner(),
+      if (st.pending > 0) _pendingBanner(st.pending),
+      _collectionBar(st),
+      Expanded(child: _content(st)),
+    ]);
+    final fab = FloatingActionButton.extended(
+      backgroundColor: AppTheme.gold,
+      foregroundColor: AppTheme.inkNavy,
+      shape: const StadiumBorder(),
+      onPressed: _addDialog,
+      icon: const Icon(Icons.add_link),
+      label: const Text('Add link', style: TextStyle(fontWeight: FontWeight.w700)),
+    );
     return Scaffold(
       backgroundColor: AppTheme.navy,
-      appBar: AppBar(
-        title: const Text('Online videos'),
-        backgroundColor: AppTheme.navy,
-        foregroundColor: AppTheme.ink,
-        elevation: 0,
-        actions: [
-          IconButton(
-            tooltip: 'Videos on this phone',
-            icon: const Icon(Icons.smartphone_outlined),
-            onPressed: () => context.push('/videos'),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: AppTheme.gold,
-        foregroundColor: AppTheme.inkNavy,
-        shape: const StadiumBorder(),
-        onPressed: _addDialog,
-        icon: const Icon(Icons.add_link),
-        label: const Text('Add link', style: TextStyle(fontWeight: FontWeight.w700)),
-      ),
-      body: Column(children: [
-        if (!st.online) _offlineBanner(),
-        _collectionBar(st),
-        Expanded(child: _content(st)),
-      ]),
+      // Inside Videos the title bar belongs to that screen.
+      appBar: widget.embedded
+          ? null
+          : AppBar(
+              title: const Text('Online videos'),
+              backgroundColor: AppTheme.navy,
+              foregroundColor: AppTheme.ink,
+              elevation: 0,
+            ),
+      floatingActionButton: fab,
+      body: body,
     );
   }
 
-  Widget _offlineBanner() => Container(
+  Widget _infoBanner(IconData icon, String text) => Container(
         width: double.infinity,
         margin: const EdgeInsets.fromLTRB(16, 4, 16, 4),
         padding: const EdgeInsets.all(10),
@@ -397,15 +386,28 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
           border: Border.all(color: AppTheme.navyOutline),
         ),
         child: Row(children: [
-          Icon(Icons.cloud_off_outlined, size: 18, color: AppTheme.textSecondary),
+          Icon(icon, size: 18, color: AppTheme.textSecondary),
           const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              'You are offline. Your saved videos are here, but playing them needs the internet.',
-              style: TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
-            ),
-          ),
+          Expanded(child: Text(text, style: TextStyle(fontSize: 12.5, color: AppTheme.textSecondary))),
         ]),
+      );
+
+  /// The server could not be reached, so the list is the copy kept on this phone.
+  Widget _cacheBanner() => _infoBanner(
+        Icons.cloud_sync_outlined,
+        'Showing the copy saved on this phone. It updates when Godfident can reach the internet.',
+      );
+
+  Widget _pendingBanner(int n) => _infoBanner(
+        Icons.schedule_send_outlined,
+        n == 1
+            ? '1 shared link is waiting. It is saved to your account once you are signed in and online.'
+            : '$n shared links are waiting. They are saved to your account once you are signed in and online.',
+      );
+
+  Widget _offlineBanner() => _infoBanner(
+        Icons.cloud_off_outlined,
+        'You are offline. Your saved videos are here, but playing them needs the internet.',
       );
 
   Widget _collectionBar(OnlineLibraryState st) {
@@ -448,8 +450,7 @@ class _OnlineVideoLibraryScreenState extends ConsumerState<OnlineVideoLibraryScr
               onPressed: () async {
                 final name = await _askText('New collection', hint: 'e.g. Sermons, Worship, Testimonies', action: 'Create');
                 if (name != null && name.trim().isNotEmpty) {
-                  final made = await _ctrl.createCollection(name);
-                  if (made == null) _say('Could not create that collection.');
+                  await _ctrl.createCollection(name); // a failure is explained by the notice below
                 }
               },
             ),

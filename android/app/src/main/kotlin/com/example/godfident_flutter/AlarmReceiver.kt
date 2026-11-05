@@ -13,6 +13,11 @@ class AlarmReceiver : BroadcastReceiver() {
         val id = intent?.getIntExtra(AlarmScheduler.EXTRA_ID, Int.MIN_VALUE) ?: Int.MIN_VALUE
         if (id == Int.MIN_VALUE) return
         val alarm = AlarmScheduler.find(context, id) ?: return
+        val now = System.currentTimeMillis()
+        android.util.Log.d(
+            "GodfidentAlarm",
+            "[AlarmReceiver] onReceive id=$id at now=$now (${java.util.Date(now)}), scheduledWas=${alarm.whenMs} (${java.util.Date(alarm.whenMs)}), diffMs=${now - alarm.whenMs}"
+        )
         // Re-arm (repeating) or forget (one-time) BEFORE ringing, so a crash
         // while ringing can never lose tomorrow's alarm.
         AlarmScheduler.onFired(context, id)
@@ -27,14 +32,19 @@ class AlarmReceiver : BroadcastReceiver() {
             return
         }
 
+        // Android delivered it noticeably after its time (Doze, no exact-alarm permission, a maker's battery
+        // saver): say when it was due, so a late ring is never mistaken for a wrong time.
+        val shown = if (now - alarm.whenMs > AlarmScheduler.LATE_NOTE_AFTER_MS && !alarm.body.contains("(due at "))
+            AlarmScheduler.withNote(alarm, AlarmScheduler.dueNote(alarm.whenMs)) else alarm
+
         if (!alarm.ring) {
-            AlarmRingService.postReminder(context, alarm.id, alarm.title, alarm.body, alarm.route, alarm.soundUri)
+            AlarmRingService.postReminder(context, shown.id, shown.title, shown.body, shown.route, shown.soundUri)
             return
         }
         val svc = Intent(context, AlarmRingService::class.java)
             .putExtra("id", alarm.id)
             .putExtra("title", alarm.title)
-            .putExtra("body", alarm.body)
+            .putExtra("body", shown.body)
             .putExtra("route", alarm.route)
             .putExtra("sound", alarm.soundUri)
             .putExtra("max", alarm.maxSeconds)
@@ -45,7 +55,7 @@ class AlarmReceiver : BroadcastReceiver() {
             // Last resort: at least show something.
             // The sound service was refused (e.g. Android would not let it start): still make a
             // noise - a notification on a channel that has the alarm sound.
-            AlarmRingService.postReminder(context, alarm.id, alarm.title, alarm.body, alarm.route, alarm.soundUri)
+            AlarmRingService.postReminder(context, shown.id, shown.title, shown.body, shown.route, shown.soundUri)
         }
     }
 }

@@ -3,8 +3,8 @@ import 'dart:async';
 import '../../lib/models/online_video.dart';
 import '../../lib/services/online_video/online_video_gateway.dart';
 
-/// In-memory stand-in for the Android database, for tests. It mimics the contract of
-/// OnlineVideoPlugin.kt: newest first, LIMIT/OFFSET paging, UNIQUE key, collections.
+/// In-memory stand-in for the phone's local cache (OnlineVideoPlugin.kt), for tests. It mimics the plugin's
+/// contract: newest first, LIMIT/OFFSET paging, UNIQUE key, collections, durable "pending shares".
 class FakeGateway implements OnlineVideoGateway {
   final List<OnlineVideo> rows = [];
   final Map<String, String> keys = {}; // key -> id
@@ -13,13 +13,24 @@ class FakeGateway implements OnlineVideoGateway {
   bool online = true;
   int pageCalls = 0;
   int saveMetaCalls = 0;
+  int clearCalls = 0;
   int _clock = 0;
+  int _shareIds = 0;
+  OpenResult openResult = OpenResult.app;
+  final opened = <String>[];
   final _net = StreamController<bool>.broadcast();
   final _pokes = StreamController<void>.broadcast();
 
   void emitOnline(bool v) {
     online = v;
     _net.add(v);
+  }
+
+  void poke() => _pokes.add(null);
+
+  /// A share arriving from the Android share menu.
+  void receiveShare(String text, {String subject = ''}) {
+    pending.add(SharedContent(id: ++_shareIds, text: text, subject: subject));
   }
 
   List<OnlineVideo> _filtered(String scope, String? cid) {
@@ -121,7 +132,12 @@ class FakeGateway implements OnlineVideoGateway {
   }
 
   @override
-  Future<bool> renameCollection(String id, String name) async => true;
+  Future<bool> renameCollection(String id, String name) async {
+    final i = cols.indexWhere((c) => c.id == id);
+    if (i < 0) return false;
+    cols[i] = OnlineCollection(id: id, name: name);
+    return true;
+  }
 
   @override
   Future<void> deleteCollection(String id) async {
@@ -131,8 +147,86 @@ class FakeGateway implements OnlineVideoGateway {
     }
   }
 
+  // ---- cache maintenance (same behaviour as OvDb.upsertRemote / syncCollections / clearCache) ----
+
   @override
-  Future<SharedContent?> takePendingShare() async => pending.isEmpty ? null : pending.removeAt(0);
+  Future<List<OnlineVideo>> upsertRemote(List<RemoteVideo> items) async {
+    final out = <OnlineVideo>[];
+    for (final r in items) {
+      // another row with the same link under a different id: the server's row wins
+      final other = keys[r.key];
+      if (other != null && other != r.id) {
+        rows.removeWhere((v) => v.id == other);
+      }
+      keys[r.key] = r.id;
+      final cid = (r.collectionId != null && cols.any((c) => c.id == r.collectionId)) ? r.collectionId : null;
+      final custom = (r.customTitle ?? '').trim();
+      final i = rows.indexWhere((v) => v.id == r.id);
+      if (i < 0) {
+        rows.add(OnlineVideo(
+          id: r.id,
+          url: r.url,
+          platform: r.platform,
+          title: custom.isNotEmpty ? custom : r.titleHint,
+          thumbUrl: r.thumbHint,
+          collectionId: cid,
+          addedAt: r.createdAt,
+          titleEdited: custom.isNotEmpty,
+        ));
+      } else {
+        final old = rows[i];
+        rows[i] = OnlineVideo(
+          id: old.id,
+          url: r.url,
+          platform: r.platform,
+          title: custom.isNotEmpty ? custom : (old.titleEdited ? null : old.title),
+          thumbUrl: old.thumbUrl,
+          collectionId: cid,
+          addedAt: r.createdAt,
+          metaState: (custom.isEmpty && old.titleEdited) ? MetaState.pending : old.metaState,
+          titleEdited: custom.isNotEmpty,
+        );
+      }
+      out.add(rows.firstWhere((v) => v.id == r.id));
+    }
+    return out;
+  }
+
+  @override
+  Future<void> syncCollections(List<OnlineCollection> collections) async {
+    final keep = collections.map((c) => c.id).toSet();
+    cols
+      ..clear()
+      ..addAll([for (final c in collections) OnlineCollection(id: c.id, name: c.name)]);
+    for (var i = 0; i < rows.length; i++) {
+      final cid = rows[i].collectionId;
+      if (cid != null && !keep.contains(cid)) rows[i] = rows[i].copyWith(clearCollection: true);
+    }
+  }
+
+  @override
+  Future<void> clearCache() async {
+    clearCalls++;
+    rows.clear();
+    keys.clear();
+    cols.clear();
+  }
+
+  // ---- shares ----
+
+  @override
+  Future<SharedContent?> takePendingShare({int afterId = 0}) async {
+    for (final s in pending) {
+      if (s.id > afterId) return s;
+    }
+    return null;
+  }
+
+  @override
+  Future<void> ackShare(int id) async => pending.removeWhere((s) => s.id == id);
+
+  @override
+  Future<int> pendingShareCount() async => pending.length;
 
   @override
   Stream<void> get sharePokes => _pokes.stream;
@@ -144,8 +238,8 @@ class FakeGateway implements OnlineVideoGateway {
   Stream<bool> get connectivity => _net.stream;
 
   @override
-  Future<bool> openExternal(String url) async => true;
-
-  @override
-  Future<bool> play({required String embedUrl, required String originalUrl, required String title, required String platform}) async => true;
+  Future<OpenResult> openExternal(String url) async {
+    opened.add(url);
+    return openResult;
+  }
 }

@@ -35,8 +35,8 @@ class LinkMetadata {
 ///  - at most [_maxParallel] requests at once;
 ///  - the result is saved locally by the caller, so it is not asked again.
 ///
-/// It uses its OWN Dio. It never goes through DioClient, so nothing here can reach
-/// the Godfident (Django) server.
+/// It uses its OWN Dio, never DioClient: these requests go to the video platforms, and
+/// DioClient would attach the person's Godfident sign-in token to them.
 class LinkMetadataService {
   LinkMetadataService({Dio? dio})
       : _dio = dio ??

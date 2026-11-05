@@ -24,23 +24,25 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 
 /**
  * Online Videos (saved links to videos that stay on Instagram / TikTok / Facebook / YouTube ...).
  *
  *  - STORAGE: a small SQLite database in the app's private storage (godfident_online_videos.db).
- *    Android's own SQLite - no extra library, no server. It stores only links and titles, never video files.
+ *    Android's own SQLite - no extra library. Since Online Videos moved to the Godfident account (Django/PostgreSQL),
+ *    this database is only a CACHE of the account's records (plus titles / thumbnail addresses, which can be looked
+ *    up again) and the place where shared links wait until they have been saved to the account. It stores no video files.
  *  - SHARE: receives ACTION_SEND text from Android's share menu. The share first lands in the screenless
  *    ShareReceiverActivity (the only share filter, see AndroidManifest.xml), which forwards it to MainActivity;
  *    this plugin reads it there and hands it to Dart. Works when Godfident is closed (the intent that started
  *    MainActivity is read when the plugin attaches) and when it is open (onNewIntent).
  *  - CONNECTIVITY: tells Dart when the phone gains/loses internet, so thumbnails and playback
  *    resume by themselves.
- *  - OPENING: starts the in-app viewer (OnlineVideoPlayerActivity) or the platform's app / browser.
+ *  - OPENING: opens a link in the platform's own app (YouTube, Instagram, TikTok, Facebook ...), or in the browser
+ *    when no such app can handle it. Godfident never plays online videos itself.
  *
- * Nothing in this file touches the network or the Godfident server.
+ * Nothing in this file touches the network or the Godfident server (that is done from Dart).
  * Registered from MainActivity.configureFlutterEngine; it does not touch any other feature.
  */
 class OnlineVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler,
@@ -48,9 +50,6 @@ class OnlineVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCall
 
     companion object {
         const val CHANNEL = "com.godfident/online_videos"
-
-        /** Shares waiting for Dart (text, subject). A queue, so two quick shares are both kept. */
-        private val pending = ConcurrentLinkedQueue<Pair<String, String>>()
     }
 
     private var ctx: Context? = null
@@ -115,22 +114,70 @@ class OnlineVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCall
      * existing launch behaviour is untouched.
      */
     private fun handleIntent(intent: Intent?) {
-        if (intent == null || intent.action != Intent.ACTION_SEND) return
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         // Re-opened from the recent-apps list: the old share intent comes back. Do not save it again.
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-        val type = intent.type ?: ""
-        if (!type.startsWith("text/")) return
 
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: ""
-        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: intent.getStringExtra(Intent.EXTRA_TITLE) ?: ""
+        val textParts = mutableListOf<String>()
+
+        // 1. EXTRA_TEXT as CharSequence or String
+        val extraText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (!extraText.isNullOrBlank()) textParts.add(extraText)
+
+        // 1b. EXTRA_TEXT list for SEND_MULTIPLE
+        intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)?.forEach { cs ->
+            if (!cs.isNullOrBlank()) textParts.add(cs.toString())
+        }
+        intent.getStringArrayListExtra(Intent.EXTRA_TEXT)?.forEach { s ->
+            if (!s.isNullOrBlank()) textParts.add(s)
+        }
+
+        // 2. Data URI
+        intent.dataString?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
+
+        // 3. ClipData
+        intent.clipData?.let { cd ->
+            for (i in 0 until cd.itemCount) {
+                val item = cd.getItemAt(i)
+                item.text?.toString()?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
+                item.uri?.toString()?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
+            }
+        }
+
+        // 4. EXTRA_STREAM if URI
+        if (intent.hasExtra(Intent.EXTRA_STREAM)) {
+            @Suppress("DEPRECATION")
+            val stream = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            if (stream != null && (stream.scheme == "http" || stream.scheme == "https")) {
+                textParts.add(stream.toString())
+            }
+        }
+
+        if (textParts.isEmpty()) return
+        val text = textParts.distinct().joinToString(" ")
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            ?: intent.getStringExtra(Intent.EXTRA_TITLE)
+            ?: ""
+
+        android.util.Log.d("GodfidentShare", "[OnlineVideoPlugin] Received share intent: text='$text', subject='$subject'")
 
         // Consume it, so a re-delivered intent (process restore, rotation) is not handled twice.
         intent.action = null
         intent.removeExtra(Intent.EXTRA_TEXT)
 
-        pending.add(Pair(text, subject))
-        // Dart may not be running yet (cold start): it asks by itself when it starts. If it is, this wakes it.
-        main.post { try { channel?.invokeMethod("shared", null) } catch (_: Exception) {} }
+        // Written to the database at once, so the link survives being signed out, offline, or the app being
+        // killed before it is saved to the account. Dart removes it (ackShare) only after it was saved.
+        val d = db ?: return
+        try {
+            io.execute {
+                try { d.enqueueShare(text, subject) } catch (_: Exception) {}
+                // Dart may not be running yet (cold start): it asks by itself when it starts. If it is, this wakes it.
+                main.post { try { channel?.invokeMethod("shared", null) } catch (_: Exception) {} }
+            }
+        } catch (_: Exception) {}
     }
 
     // ───────────── connectivity ─────────────
@@ -200,40 +247,52 @@ class OnlineVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCall
         return if (u.scheme == "https" || u.scheme == "http") u else null
     }
 
-    /** The platform's own app if it handles the link, otherwise the browser. */
-    private fun openExternal(url: String): Boolean {
-        val uri = httpUri(url) ?: return false
-        val from: Context = activity ?: ctx ?: return false
-        val i = Intent(Intent.ACTION_VIEW, uri)
-        if (activity == null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return try {
-            from.startActivity(i)
-            true
-        } catch (_: ActivityNotFoundException) {
-            false
-        } catch (_: SecurityException) {
-            false
+    /** The platform's own app for a link's host (tried first, by package name, so it works on every Android version). */
+    private fun appPackagesFor(uri: Uri): List<String> {
+        val h = (uri.host ?: "").lowercase().removePrefix("www.")
+        fun on(vararg d: String) = d.any { h == it || h.endsWith(".$it") }
+        return when {
+            on("youtube.com", "youtu.be") -> listOf("com.google.android.youtube")
+            on("instagram.com", "instagr.am") -> listOf("com.instagram.android")
+            on("tiktok.com") -> listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+            on("facebook.com", "fb.watch", "fb.com") -> listOf("com.facebook.katana", "com.facebook.lite")
+            on("vimeo.com") -> listOf("com.vimeo.android.videoapp")
+            else -> emptyList()
         }
     }
 
-    /** The in-app viewer: an official embed page in a WebView, with Back and "Open original". */
-    private fun play(call: MethodCall): Boolean {
-        val embed = call.argument<String>("embedUrl") ?: return false
-        val uri = httpUri(embed) ?: return false
-        if (uri.scheme != "https") return false
-        val from: Context = activity ?: ctx ?: return false
-        val i = Intent(from, OnlineVideoPlayerActivity::class.java)
-            .putExtra(OnlineVideoPlayerActivity.EXTRA_EMBED, embed)
-            .putExtra(OnlineVideoPlayerActivity.EXTRA_URL, call.argument<String>("originalUrl") ?: embed)
-            .putExtra(OnlineVideoPlayerActivity.EXTRA_TITLE, call.argument<String>("title") ?: "")
-            .putExtra(OnlineVideoPlayerActivity.EXTRA_PLATFORM, call.argument<String>("platform") ?: "")
-        if (activity == null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return try {
-            from.startActivity(i)
-            true
-        } catch (_: Exception) {
-            false
+    /**
+     * Opens the link where it lives. Returns "app", "browser" or "failed".
+     *  1. the platform's own app, if it is installed and accepts the link;
+     *  2. Android 11+: any NON-browser app that handles this kind of link (App Links / deep links);
+     *  3. the phone's default browser.
+     * The video is never played inside Godfident and nothing is downloaded.
+     */
+    private fun openExternal(url: String): String {
+        val uri = httpUri(url) ?: return "failed"
+        val from: Context = activity ?: ctx ?: return "failed"
+
+        fun launch(i: Intent): Boolean {
+            i.addCategory(Intent.CATEGORY_BROWSABLE)
+            if (activity == null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return try {
+                from.startActivity(i)
+                true
+            } catch (_: ActivityNotFoundException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
         }
+
+        for (pkg in appPackagesFor(uri)) {
+            if (launch(Intent(Intent.ACTION_VIEW, uri).setPackage(pkg))) return "app"
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Throws ActivityNotFoundException (caught above) when only browsers could open the link.
+            if (launch(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER))) return "app"
+        }
+        return if (launch(Intent(Intent.ACTION_VIEW, uri))) "browser" else "failed"
     }
 
     // ───────────── method channel ─────────────
@@ -284,13 +343,21 @@ class OnlineVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCall
             }
             "deleteCollection" -> dbCall(result) { it.deleteCollection(call.argument<String>("id") ?: "") }
 
-            "takePendingShare" -> {
-                val p = pending.poll()
-                result.success(if (p == null) null else mapOf("text" to p.first, "subject" to p.second))
+            "upsertRemote" -> dbCall(result) {
+                @Suppress("UNCHECKED_CAST")
+                it.upsertRemote((call.argument<List<Map<String, Any?>>>("items")) ?: emptyList())
             }
+            "syncCollections" -> dbCall(result) {
+                @Suppress("UNCHECKED_CAST")
+                it.syncCollections((call.argument<List<Map<String, Any?>>>("collections")) ?: emptyList())
+            }
+            "clearCache" -> dbCall(result) { it.clearCache() }
+
+            "takePendingShare" -> dbCall(result) { it.nextShare((call.argument<Number>("afterId") ?: 0).toLong()) }
+            "ackShare" -> dbCall(result) { it.ackShare((call.argument<Number>("id") ?: 0).toLong()) }
+            "pendingShareCount" -> dbCall(result) { it.pendingShareCount() }
             "isOnline" -> result.success(isOnlineNow())
             "openExternal" -> result.success(openExternal(call.argument<String>("url") ?: ""))
-            "play" -> result.success(play(call))
             else -> result.notImplemented()
         }
     }
@@ -318,16 +385,18 @@ class OnlineVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCall
 }
 
 /**
- * The Online Videos database.
+ * The Online Videos database - a CACHE of the person's account (the server is the source of truth).
  *
- *  videos       one row per saved link. dedupe_key is UNIQUE: the same video can never be saved twice,
- *               however the link was shared (the key is worked out in Dart, see video_link.dart).
- *  collections  names the person created. Deleting one never deletes videos (their collection_id
- *               just becomes NULL).
+ *  videos          one row per saved link, with the id the server gave it. dedupe_key is UNIQUE: the same video
+ *                  can never appear twice, however the link was shared (the key is worked out in Dart, see
+ *                  video_link.dart). title / thumb_url / meta_state are regenerable presentation data kept only here.
+ *  collections     the person's collections. Deleting one never deletes videos (their collection_id becomes NULL).
+ *  pending_shares  links received from the share menu that are not saved to the account yet (signed out / offline).
+ *                  A row is deleted only after the server accepted the link.
  *
  * Paging is done here with LIMIT / OFFSET, so opening the library reads one page of rows, not all of them.
  */
-private class OvDb(c: Context) : SQLiteOpenHelper(c.applicationContext, "godfident_online_videos.db", null, 1) {
+private class OvDb(c: Context) : SQLiteOpenHelper(c.applicationContext, "godfident_online_videos.db", null, 2) {
 
     companion object {
         private const val COLS = "id, url, platform, title, thumb_url, collection_id, added_at, meta_state, title_edited"
@@ -356,10 +425,19 @@ private class OvDb(c: Context) : SQLiteOpenHelper(c.applicationContext, "godfide
         )
         db.execSQL("CREATE INDEX idx_videos_added ON videos(added_at DESC, id DESC)")
         db.execSQL("CREATE INDEX idx_videos_collection ON videos(collection_id, added_at DESC)")
+        createPending(db)
+    }
+
+    private fun createPending(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS pending_shares (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, subject TEXT NOT NULL, created_at INTEGER NOT NULL)"
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Version 1 only. Future versions add columns here with ALTER TABLE; never drop the person's links.
+        // Never drop anything here; only add.
+        if (oldVersion < 2) createPending(db)
     }
 
     private fun str(c: Cursor, i: Int): String? = if (c.isNull(i)) null else c.getString(i)
@@ -479,6 +557,139 @@ private class OvDb(c: Context) : SQLiteOpenHelper(c.applicationContext, "godfide
         }
         return n > 0
     }
+
+    // ───────────── cache of the account's records ─────────────
+
+    /**
+     * Stores records fetched from the server and returns the stored rows (with the title / thumbnail the phone already
+     * had). The server decides the id, link, platform, collection, date and the title the person typed; the phone keeps
+     * ownership of the regenerable title / thumbnail / lookup state.
+     */
+    fun upsertRemote(items: List<Map<String, Any?>>): List<Map<String, Any?>> {
+        val wd = writableDatabase
+        val out = ArrayList<Map<String, Any?>>()
+        wd.beginTransaction()
+        try {
+            for (m in items) {
+                val id = m["id"] as? String ?: continue
+                val url = m["url"] as? String ?: continue
+                val key = m["key"] as? String ?: continue
+                val platform = m["platform"] as? String ?: "other"
+                val collectionId = (m["collectionId"] as? String)?.takeIf { collectionExists(it) }
+                val custom = (m["customTitle"] as? String)?.trim().orEmpty()
+                val addedAt = (m["addedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+
+                // An older row for the same video under another id (saved before accounts): the server's row wins.
+                wd.delete("videos", "dedupe_key = ? AND id <> ?", arrayOf(key, id))
+
+                val existing = get(id)
+                val cv = ContentValues()
+                cv.put("url", url)
+                cv.put("dedupe_key", key)
+                cv.put("platform", platform)
+                cv.put("added_at", addedAt)
+                if (collectionId != null) cv.put("collection_id", collectionId) else cv.putNull("collection_id")
+                if (existing == null) {
+                    cv.put("id", id)
+                    val hint = (m["titleHint"] as? String)?.trim().orEmpty()
+                    val title = if (custom.isNotEmpty()) custom else hint
+                    if (title.isNotEmpty()) cv.put("title", title.take(200)) else cv.putNull("title")
+                    cv.put("title_edited", if (custom.isNotEmpty()) 1 else 0)
+                    val thumb = (m["thumbHint"] as? String)?.trim().orEmpty()
+                    if (thumb.isNotEmpty()) cv.put("thumb_url", thumb) else cv.putNull("thumb_url")
+                    cv.put("meta_state", 0)
+                    wd.insertOrThrow("videos", null, cv)
+                } else {
+                    if (custom.isNotEmpty()) {
+                        cv.put("title", custom.take(200)); cv.put("title_edited", 1)
+                    } else if ((existing["titleEdited"] as? Int) == 1) {
+                        // The title was renamed back to nothing on another phone: look the platform's title up again.
+                        cv.putNull("title"); cv.put("title_edited", 0); cv.put("meta_state", 0)
+                    }
+                    wd.update("videos", cv, "id = ?", arrayOf(id))
+                }
+                get(id)?.let { out.add(it) }
+            }
+            wd.setTransactionSuccessful()
+        } finally {
+            wd.endTransaction()
+        }
+        return out
+    }
+
+    /** Makes the cached collections match the server's list. Videos of a removed collection become "not sorted". */
+    fun syncCollections(list: List<Map<String, Any?>>): Boolean {
+        val wd = writableDatabase
+        wd.beginTransaction()
+        try {
+            val keep = HashSet<String>()
+            for (m in list) {
+                val id = m["id"] as? String ?: continue
+                val name = (m["name"] as? String)?.trim()?.take(60) ?: continue
+                keep.add(id)
+                // A different local collection with the same name would break the unique name index.
+                wd.execSQL("UPDATE videos SET collection_id = NULL WHERE collection_id IN (SELECT id FROM collections WHERE name = ? COLLATE NOCASE AND id <> ?)", arrayOf(name, id))
+                wd.delete("collections", "name = ? COLLATE NOCASE AND id <> ?", arrayOf(name, id))
+                val cv = ContentValues()
+                cv.put("name", name)
+                if (wd.update("collections", cv, "id = ?", arrayOf(id)) == 0) {
+                    cv.put("id", id); cv.put("created_at", System.currentTimeMillis())
+                    wd.insertOrThrow("collections", null, cv)
+                }
+            }
+            val stale = ArrayList<String>()
+            wd.rawQuery("SELECT id FROM collections", null).use { c -> while (c.moveToNext()) if (!keep.contains(c.getString(0))) stale.add(c.getString(0)) }
+            for (id in stale) {
+                wd.execSQL("UPDATE videos SET collection_id = NULL WHERE collection_id = ?", arrayOf(id))
+                wd.delete("collections", "id = ?", arrayOf(id))
+            }
+            wd.setTransactionSuccessful()
+            return true
+        } finally {
+            wd.endTransaction()
+        }
+    }
+
+    /** Sign-out / another account: forget the cached library. Shares waiting to be saved are NOT touched. */
+    fun clearCache(): Boolean {
+        val wd = writableDatabase
+        wd.beginTransaction()
+        try {
+            wd.delete("videos", null, null)
+            wd.delete("collections", null, null)
+            wd.setTransactionSuccessful()
+            return true
+        } finally {
+            wd.endTransaction()
+        }
+    }
+
+    // ───────────── shares waiting to be saved ─────────────
+
+    /** Keeps a received share until it is saved. Capped, and the same text twice is kept once. */
+    fun enqueueShare(text: String, subject: String) {
+        val wd = writableDatabase
+        val now = System.currentTimeMillis()
+        wd.delete("pending_shares", "created_at < ?", arrayOf((now - 30L * 24 * 3600 * 1000).toString()))
+        if (DatabaseUtils.longForQuery(wd, "SELECT COUNT(*) FROM pending_shares WHERE text = ?", arrayOf(text)) > 0) return
+        val cv = ContentValues()
+        cv.put("text", text); cv.put("subject", subject); cv.put("created_at", now)
+        wd.insert("pending_shares", null, cv)
+        wd.execSQL("DELETE FROM pending_shares WHERE id NOT IN (SELECT id FROM pending_shares ORDER BY id DESC LIMIT 20)")
+    }
+
+    /** The oldest waiting share with an id above [afterId], or null. It stays stored until [ackShare]. */
+    fun nextShare(afterId: Long): Map<String, Any?>? {
+        readableDatabase.rawQuery(
+            "SELECT id, text, subject FROM pending_shares WHERE id > ? ORDER BY id ASC LIMIT 1", arrayOf(afterId.toString())
+        ).use { c ->
+            return if (c.moveToFirst()) mapOf("id" to c.getLong(0), "text" to c.getString(1), "subject" to c.getString(2)) else null
+        }
+    }
+
+    fun ackShare(id: Long): Boolean = writableDatabase.delete("pending_shares", "id = ?", arrayOf(id.toString())) > 0
+
+    fun pendingShareCount(): Long = DatabaseUtils.longForQuery(readableDatabase, "SELECT COUNT(*) FROM pending_shares", null)
 
     // ───────────── collections ─────────────
 

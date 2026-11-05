@@ -14,6 +14,15 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 
 /**
+ * Runs [block] and swallows anything it throws. Every Runnable this service posts to the main thread goes
+ * through here: an exception that escapes on the main thread kills the whole app process, and when the
+ * process of an accessibility service dies Android switches that service OFF ("Godfident Focus turned off").
+ */
+private inline fun safely(block: () -> Unit) {
+    try { block() } catch (_: Throwable) {}
+}
+
+/**
  * Instant app blocking.
  *
  * Android 10+ forbids a plain background service from opening screens, which is
@@ -64,7 +73,7 @@ class FocusAccessibilityService : AccessibilityService() {
         /** Called by the background watcher when a limited app has used up its day. False = the service is not running. */
         fun blockByLimit(pkg: String): Boolean {
             val svc = instance ?: return false
-            svc.handler.post { svc.blockApp(pkg, true) }
+            svc.handler.post { safely { svc.blockApp(pkg, true) } }
             return true
         }
 
@@ -72,7 +81,7 @@ class FocusAccessibilityService : AccessibilityService() {
         fun onBlockedLookup() {
             val svc = instance ?: return
             if (BROWSER_URL_IDS.containsKey(frontPkg) || frontPkg.contains("browser")) {
-                svc.handler.post { svc.closeBlockedPage("That website is blocked") }
+                svc.handler.post { safely { svc.closeBlockedPage("That website is blocked") } }
             }
         }
 
@@ -104,6 +113,8 @@ class FocusAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         isConnected = true
         instance = this
+        // Record crashes / unbinds so the Permissions screen can say why protection stopped (see ServiceHealth.kt).
+        try { ServiceHealth.install(this); ServiceHealth.noteConnected(this) } catch (_: Throwable) {}
         // From now on Godfident knows the person wants this on, and can bring it back if Android turns it off.
         try { AccessibilityGuard.markWanted(this, true) } catch (_: Throwable) {}
         // The system starts this service at boot even when other background starts are blocked:
@@ -114,6 +125,7 @@ class FocusAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         isConnected = false
+        try { ServiceHealth.noteUnbind(this) } catch (_: Throwable) {}
         return super.onUnbind(intent)
     }
 
@@ -135,7 +147,7 @@ class FocusAccessibilityService : AccessibilityService() {
         if (now - lastRedirectAt < 4000) return
         lastRedirectAt = now
         performGlobalAction(GLOBAL_ACTION_BACK)
-        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 250)
+        handler.postDelayed({ safely { performGlobalAction(GLOBAL_ACTION_HOME) } }, 250)
         try { Toast.makeText(this, message, Toast.LENGTH_LONG).show() } catch (_: Exception) {}
         handler.postDelayed({
             try {
@@ -288,7 +300,7 @@ class FocusAccessibilityService : AccessibilityService() {
     // ───────────── daily time limits ─────────────
 
     private var limitPkg: String? = null
-    private val limitRunnable = Runnable { limitTimeUp() }
+    private val limitRunnable = Runnable { safely { limitTimeUp() } }
 
     /** If [pkg] has a daily limit, wake up when its remaining time is used up. */
     private fun watchLimit(pkg: String) {

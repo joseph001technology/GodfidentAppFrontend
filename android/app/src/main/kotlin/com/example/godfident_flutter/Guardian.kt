@@ -130,6 +130,9 @@ object Guardian {
         // 5. The accessibility service.
         try { AccessibilityGuard.check(c) } catch (_: Exception) {}
 
+        // 5b. Floating Godfident Focus button: restore it if the person turned it on and Android allows it.
+        try { SosService.restoreIfWanted(c) } catch (_: Throwable) {}
+
         // 6. Next heartbeat.
         scheduleHeartbeat(c)
     }
@@ -219,6 +222,7 @@ class GuardianService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        try { ServiceHealth.install(this) } catch (_: Throwable) {} // remembers crashes (ServiceHealth.kt)
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.getNotificationChannel(CHANNEL) == null) {
@@ -301,7 +305,9 @@ object AccessibilityGuard {
     private const val PREFS = "godfident_a11y_guard"
     const val KEY_WANTED = "wanted"
     private const val KEY_LAST_NAG = "last_nag"
-    private const val NAG_EVERY_MS = 6L * 60L * 60L * 1000L
+    // Was 6 hours: far too slow when protection has silently stopped. One hour normally, and a Focus
+    // session that is running right now is told about it much sooner (see check()).
+    private const val NAG_EVERY_MS = 60L * 60L * 1000L
     private const val CHANNEL = "godfident_a11y_off"
     private const val NOTIF_ID = 4410
 
@@ -318,7 +324,10 @@ object AccessibilityGuard {
         }
         if (tryRestore(c)) return
         val now = System.currentTimeMillis()
-        if (now - p(c).getLong(KEY_LAST_NAG, 0L) < NAG_EVERY_MS) return
+        val sessionRunning = try { FocusPolicy.isSessionActive(c) } catch (_: Throwable) { false }
+        // At most one nag every 10 minutes during a session, one an hour otherwise.
+        val every = if (sessionRunning) 10L * 60L * 1000L else NAG_EVERY_MS
+        if (now - p(c).getLong(KEY_LAST_NAG, 0L) < every) return
         p(c).edit().putLong(KEY_LAST_NAG, now).apply()
         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(

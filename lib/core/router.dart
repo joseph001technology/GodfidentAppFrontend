@@ -38,8 +38,9 @@ import '../screens/focus/website_protection_screen.dart';
 import '../screens/focus/permissions_screen.dart';
 import '../screens/music/music_screen.dart';
 import '../screens/video/video_library_screen.dart';
-import '../screens/video/online_video_library_screen.dart';
 import '../screens/video/video_player_screen.dart';
+import '../screens/sos/sos_screen.dart';
+import '../screens/sos/sos_settings_screen.dart';
 import '../screens/settings/edit_profile_screen.dart';
 import '../screens/settings/profile_screen.dart';
 import '../screens/settings/change_password_screen.dart';
@@ -79,21 +80,35 @@ final routerProvider = Provider<GoRouter>((ref) {
         ),
       ),
 
+      // SOS rescue: full screen, outside the bottom-bar shell, so nothing else competes for attention.
+      GoRoute(path: '/sos', builder: (_, __) => const SosScreen()),
+
       ShellRoute(
         builder: (context, state, child) => ShellScaffold(child: child),
         routes: [
           GoRoute(path: '/home', builder: (_, __) => const HomeScreen()),
           GoRoute(path: '/music', builder: (_, __) => const MusicScreen()),
-          GoRoute(path: '/videos', builder: (_, __) => const VideoLibraryScreen()),
-          // Online videos (saved links). Separate from /videos, which holds the clips stored on the phone.
           GoRoute(
-            path: '/online-videos',
-            builder: (_, state) => OnlineVideoLibraryScreen(
+            path: '/videos',
+            builder: (_, state) => VideoLibraryScreen(
               // New key per saved link, so opening it from a share always shows the "add to a collection" sheet.
-              key: ValueKey('online-${state.uri.queryParameters['added'] ?? ''}-${state.uri.queryParameters['dup'] ?? ''}'),
+              key: ValueKey('videos-${state.uri.queryParameters['tab'] ?? ''}-${state.uri.queryParameters['added'] ?? ''}-${state.uri.queryParameters['dup'] ?? ''}'),
+              initialTab: state.uri.queryParameters['tab'] == 'online' ? 1 : 0,
               addedId: state.uri.queryParameters['added'],
               wasDuplicate: state.uri.queryParameters['dup'] == '1',
             ),
+          ),
+          // Online videos are the "Online" tab of Videos. This address still works (older links, the share flow).
+          GoRoute(
+            path: '/online-videos',
+            redirect: (_, state) {
+              final q = state.uri.queryParameters;
+              return Uri(path: '/videos', queryParameters: {
+                'tab': 'online',
+                if (q['added'] != null) 'added': q['added']!,
+                if (q['dup'] != null) 'dup': q['dup']!,
+              }).toString();
+            },
           ),
           GoRoute(
             path: '/bible',
@@ -226,6 +241,9 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
+
+          // Floating Godfident Focus button settings (Start Focus / SOS)
+          GoRoute(path: '/sos-settings', builder: (_, __) => const SosSettingsScreen()),
 
           // Notification settings
           GoRoute(

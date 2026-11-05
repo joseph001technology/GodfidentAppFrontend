@@ -18,7 +18,9 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Real website blocking.
@@ -236,7 +238,12 @@ class WebsiteBlockVpnService : VpnService() {
         isRunning = true
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ACTIVE, true).apply()
         scheduleWatchdog(this)
-        pool = Executors.newCachedThreadPool()
+        // Bounded pool (was unbounded): a burst of DNS lookups while the network is down could otherwise create
+        // hundreds of threads, run out of memory and crash the whole app (taking the accessibility service with it).
+        // When the queue is full the oldest waiting lookup is dropped; the app simply retries it.
+        pool = ThreadPoolExecutor(
+            8, 32, 30L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(256), ThreadPoolExecutor.DiscardOldestPolicy()
+        ).also { it.allowCoreThreadTimeOut(true) }
         worker = Thread({ runLoop(pfd) }, "godfident-dns").also { it.start() }
         return START_STICKY
     }
@@ -291,8 +298,8 @@ class WebsiteBlockVpnService : VpnService() {
             val packet = buf.copyOf(len)
             try {
                 handlePacket(packet, output, prefs)
-            } catch (_: Exception) {
-                // malformed packet: drop it
+            } catch (_: Throwable) {
+                // malformed packet (or an Error such as out-of-memory): drop it, keep the filter running
             }
         }
     }
@@ -333,9 +340,13 @@ class WebsiteBlockVpnService : VpnService() {
             writeReply(out, dstIp, srcIp, srcPort, reply)
         } else {
             pool?.execute {
-                // If no resolver answers, fail fast (SERVFAIL) instead of leaving the app hanging.
-                val reply = forward(dns) ?: buildServFail(dns, parsed.second)
-                writeReply(out, dstIp, srcIp, srcPort, reply)
+                // Nothing may escape a pool thread: an uncaught Throwable there crashes the whole app.
+                try {
+                    // If no resolver answers, fail fast (SERVFAIL) instead of leaving the app hanging.
+                    val reply = forward(dns) ?: buildServFail(dns, parsed.second)
+                    writeReply(out, dstIp, srcIp, srcPort, reply)
+                } catch (_: Throwable) {
+                }
             }
         }
     }

@@ -1,0 +1,2943 @@
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/AndroidManifest.xml godfident/android/app/src/main/AndroidManifest.xml
+--- godfident_orig/android/app/src/main/AndroidManifest.xml	2026-10-28 14:14:52.000000000 +0300
++++ godfident/android/app/src/main/AndroidManifest.xml	2026-10-29 01:29:25.083072336 +0300
+@@ -52,6 +52,11 @@
+     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+         tools:ignore="ProtectedPermissions" />
+ 
++    <!-- SOS button: draws ONE small Godfident button (and its confirmation panel) over other apps.
++         A "special" permission: no dialog, the person switches it on in Android's "Display over other
++         apps" screen (Godfident opens it from Settings > SOS). It is never used to read the screen. -->
++    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
++
+     <!-- Songs on this phone: Android 13+ uses READ_MEDIA_AUDIO, older versions the storage permission. -->
+     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+@@ -222,6 +227,26 @@
+         </service>
+         <receiver android:name=".SessionEndReceiver" android:exported="false" />
+ 
++        <!-- SOS: the floating button + confirmation panel (system overlay windows). See SosService.kt. -->
++        <service
++            android:name=".SosService"
++            android:exported="false"
++            android:foregroundServiceType="specialUse">
++            <property
++                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
++                android:value="Shows the user's floating SOS button over other apps and asks for confirmation before starting a five-minute session" />
++        </service>
++
++        <!-- SOS: invisible landing point of the notification's "SOS / Get Help" action. It only opens the
++             confirmation; it never starts SOS. Empty task affinity so it does not pull Godfident to the front. -->
++        <activity
++            android:name=".SosEntryActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:taskAffinity=""
++            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
++
+         <!-- Re-applies protection after a reboot. -->
+         <receiver
+             android:name=".BootReceiver"
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/BootReceiver.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/BootReceiver.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/BootReceiver.kt	2026-10-28 14:14:53.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/BootReceiver.kt	2026-10-29 01:26:46.449250931 +0300
+@@ -28,6 +28,10 @@
+         // Bring the background guardian (and with it every alarm) back first.
+         try { Guardian.ensure(context) } catch (_: Exception) {}
+ 
++        // SOS button / notification come back after a restart only if the person turned them on and
++        // Android still allows the overlay. Never throws.
++        try { SosService.restoreIfWanted(context) } catch (_: Throwable) {}
++
+         // Periodic check: only protection is re-applied (a Focus session is
+         // time-boxed and handled by its own service).
+         if (action == ACTION_WATCHDOG) {
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/FocusAccessibilityService.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/FocusAccessibilityService.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/FocusAccessibilityService.kt	2026-10-28 14:14:53.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/FocusAccessibilityService.kt	2026-10-29 01:26:23.185322458 +0300
+@@ -14,6 +14,15 @@
+ import android.widget.Toast
+ 
+ /**
++ * Runs [block] and swallows anything it throws. Every Runnable this service posts to the main thread goes
++ * through here: an exception that escapes on the main thread kills the whole app process, and when the
++ * process of an accessibility service dies Android switches that service OFF ("Godfident Focus turned off").
++ */
++private inline fun safely(block: () -> Unit) {
++    try { block() } catch (_: Throwable) {}
++}
++
++/**
+  * Instant app blocking.
+  *
+  * Android 10+ forbids a plain background service from opening screens, which is
+@@ -64,7 +73,7 @@
+         /** Called by the background watcher when a limited app has used up its day. False = the service is not running. */
+         fun blockByLimit(pkg: String): Boolean {
+             val svc = instance ?: return false
+-            svc.handler.post { svc.blockApp(pkg, true) }
++            svc.handler.post { safely { svc.blockApp(pkg, true) } }
+             return true
+         }
+ 
+@@ -72,7 +81,7 @@
+         fun onBlockedLookup() {
+             val svc = instance ?: return
+             if (BROWSER_URL_IDS.containsKey(frontPkg) || frontPkg.contains("browser")) {
+-                svc.handler.post { svc.closeBlockedPage("That website is blocked") }
++                svc.handler.post { safely { svc.closeBlockedPage("That website is blocked") } }
+             }
+         }
+ 
+@@ -104,6 +113,8 @@
+         super.onServiceConnected()
+         isConnected = true
+         instance = this
++        // Record crashes / unbinds so the Permissions screen can say why protection stopped (see ServiceHealth.kt).
++        try { ServiceHealth.install(this); ServiceHealth.noteConnected(this) } catch (_: Throwable) {}
+         // From now on Godfident knows the person wants this on, and can bring it back if Android turns it off.
+         try { AccessibilityGuard.markWanted(this, true) } catch (_: Throwable) {}
+         // The system starts this service at boot even when other background starts are blocked:
+@@ -114,6 +125,7 @@
+ 
+     override fun onUnbind(intent: Intent?): Boolean {
+         isConnected = false
++        try { ServiceHealth.noteUnbind(this) } catch (_: Throwable) {}
+         return super.onUnbind(intent)
+     }
+ 
+@@ -135,7 +147,7 @@
+         if (now - lastRedirectAt < 4000) return
+         lastRedirectAt = now
+         performGlobalAction(GLOBAL_ACTION_BACK)
+-        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 250)
++        handler.postDelayed({ safely { performGlobalAction(GLOBAL_ACTION_HOME) } }, 250)
+         try { Toast.makeText(this, message, Toast.LENGTH_LONG).show() } catch (_: Exception) {}
+         handler.postDelayed({
+             try {
+@@ -288,7 +300,7 @@
+     // ───────────── daily time limits ─────────────
+ 
+     private var limitPkg: String? = null
+-    private val limitRunnable = Runnable { limitTimeUp() }
++    private val limitRunnable = Runnable { safely { limitTimeUp() } }
+ 
+     /** If [pkg] has a daily limit, wake up when its remaining time is used up. */
+     private fun watchLimit(pkg: String) {
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/FocusBlockingService.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/FocusBlockingService.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/FocusBlockingService.kt	2026-10-28 14:14:53.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/FocusBlockingService.kt	2026-10-29 01:26:23.188856524 +0300
+@@ -75,6 +75,16 @@
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        // Android requires startForeground() right after startForegroundService(), even if this service then
++        // decides to stop at once. Skipping it (the early stopSelf() calls below) throws
++        // ForegroundServiceDidNotStartInTimeException, which crashes the app and makes Android switch the
++        // accessibility service off. So the notification always goes up first.
++        try {
++            startForeground(NOTIFICATION_ID, buildNotification())
++        } catch (_: Exception) {
++            stopSelf()
++            return START_NOT_STICKY
++        }
+         if (intent != null && intent.hasExtra(EXTRA_BLOCKED_PACKAGES)) {
+             // Fresh start from the app.
+             blockedPackages = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES)?.toSet() ?: emptySet()
+@@ -105,7 +115,6 @@
+         }
+ 
+         alwaysAllowed = computeAlwaysAllowed()
+-        startForeground(NOTIFICATION_ID, buildNotification())
+         pollHandler.removeCallbacks(pollRunnable)
+         pollHandler.post(pollRunnable)
+         return START_STICKY
+@@ -211,6 +220,7 @@
+ 
+     private fun buildNotification(): android.app.Notification {
+         val openAppIntent = packageManager.getLaunchIntentForPackage(ownPackageName)
++            ?: Intent(this, MainActivity::class.java) // never null: PendingIntent.getActivity(null) would crash
+         val pendingIntent = PendingIntent.getActivity(
+             this, 0, openAppIntent,
+             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/Guardian.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/Guardian.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/Guardian.kt	2026-10-28 14:14:53.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/Guardian.kt	2026-10-29 01:29:07.047259759 +0300
+@@ -130,6 +130,9 @@
+         // 5. The accessibility service.
+         try { AccessibilityGuard.check(c) } catch (_: Exception) {}
+ 
++        // 5b. SOS button / notification: restore them if the person turned them on and Android allows it.
++        try { SosService.restoreIfWanted(c, includeNotification = false) } catch (_: Throwable) {}
++
+         // 6. Next heartbeat.
+         scheduleHeartbeat(c)
+     }
+@@ -219,6 +222,7 @@
+ 
+     override fun onCreate() {
+         super.onCreate()
++        try { ServiceHealth.install(this) } catch (_: Throwable) {} // remembers crashes (ServiceHealth.kt)
+         if (Build.VERSION.SDK_INT >= 26) {
+             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+             if (nm.getNotificationChannel(CHANNEL) == null) {
+@@ -301,7 +305,9 @@
+     private const val PREFS = "godfident_a11y_guard"
+     const val KEY_WANTED = "wanted"
+     private const val KEY_LAST_NAG = "last_nag"
+-    private const val NAG_EVERY_MS = 6L * 60L * 60L * 1000L
++    // Was 6 hours: far too slow when protection has silently stopped. One hour normally, and a Focus
++    // session that is running right now is told about it much sooner (see check()).
++    private const val NAG_EVERY_MS = 60L * 60L * 1000L
+     private const val CHANNEL = "godfident_a11y_off"
+     private const val NOTIF_ID = 4410
+ 
+@@ -318,7 +324,10 @@
+         }
+         if (tryRestore(c)) return
+         val now = System.currentTimeMillis()
+-        if (now - p(c).getLong(KEY_LAST_NAG, 0L) < NAG_EVERY_MS) return
++        val sessionRunning = try { FocusPolicy.isSessionActive(c) } catch (_: Throwable) { false }
++        // At most one nag every 10 minutes during a session, one an hour otherwise.
++        val every = if (sessionRunning) 10L * 60L * 1000L else NAG_EVERY_MS
++        if (now - p(c).getLong(KEY_LAST_NAG, 0L) < every) return
+         p(c).edit().putLong(KEY_LAST_NAG, now).apply()
+         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {
+             nm.createNotificationChannel(
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/MainActivity.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/MainActivity.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/MainActivity.kt	2026-10-28 14:14:53.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/MainActivity.kt	2026-10-29 01:26:46.450336628 +0300
+@@ -45,6 +45,7 @@
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
++        try { ServiceHealth.install(this) } catch (_: Throwable) {} // remembers crashes (ServiceHealth.kt)
+         consumeBlockedAppExtra(intent)
+         consumeAlarmRoute(intent)
+         consumeRedirect(intent)
+@@ -52,6 +53,13 @@
+         try { Guardian.ensure(this) } catch (_: Exception) {}
+     }
+ 
++    override fun onResume() {
++        super.onResume()
++        // Back from Android's overlay-permission screen (or any other): start / repair the SOS button and
++        // notification if the person has turned them on. Never throws.
++        try { SosService.restoreIfWanted(this) } catch (_: Throwable) {}
++    }
++
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+         setIntent(intent)
+@@ -123,6 +131,9 @@
+         // Online videos: saved links (local database), Android share intake, in-app viewer launcher.
+         flutterEngine.plugins.add(OnlineVideoPlugin())
+ 
++        // SOS button, SOS notification and the confirmed-SOS hand-off (own channel `com.godfident/sos`).
++        flutterEngine.plugins.add(SosPlugin())
++
+         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+         channel = ch
+         ch.setMethodCallHandler { call, result ->
+@@ -208,6 +219,9 @@
+ 
+                 "getSdkInt" -> result.success(Build.VERSION.SDK_INT)
+ 
++                // Why did protection stop? Crash / force-stop evidence kept on the phone (ServiceHealth.kt).
++                "serviceHealth" -> result.success(ServiceHealth.report(this))
++
+                 // ───── ringing alarms (reminder alarms, pre-set Focus sessions) ─────
+                 "scheduleAlarm" -> {
+                     try {
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/ServiceHealth.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/ServiceHealth.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/ServiceHealth.kt	1970-01-01 03:00:00.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/ServiceHealth.kt	2026-10-29 01:26:23.028949215 +0300
+@@ -0,0 +1,131 @@
++package com.example.godfident_flutter
++
++import android.app.ActivityManager
++import android.app.ApplicationExitInfo
++import android.content.Context
++import android.os.Build
++
++/**
++ * Evidence about WHY Godfident's protection stopped, so "Godfident Focus keeps turning off" can be
++ * diagnosed instead of guessed.
++ *
++ * Android switches an accessibility service OFF when the app's process is force-stopped (by the user,
++ * or by a phone cleaner / battery manager such as Phone Master, Optimizer, Security) or when the process
++ * crashes. This file records, on the phone only and with no personal data:
++ *  - the last crash of the app (exception class and the Godfident method it happened in, never its message);
++ *  - when the accessibility service last connected / was unbound by the system;
++ *  - on Android 11+, the reasons Android itself recorded for the last process exits.
++ * Nothing here is sent anywhere. The Permissions screen reads it through the `serviceHealth` channel call.
++ */
++object ServiceHealth {
++    private const val PREFS = "godfident_health"
++    private const val K_CRASH_AT = "crash_at"
++    private const val K_CRASH = "crash"
++    private const val K_CONNECTED_AT = "a11y_connected_at"
++    private const val K_UNBIND_AT = "a11y_unbind_at"
++    private const val K_UNBIND_COUNT = "a11y_unbind_count"
++
++    @Volatile private var installed = false
++
++    private fun p(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++
++    /**
++     * Remembers the last crash, then lets Android's normal crash handling continue unchanged.
++     * Safe to call from every entry point: it installs itself once per process.
++     */
++    @Synchronized
++    fun install(c: Context) {
++        if (installed) return
++        installed = true
++        val app = c.applicationContext
++        val previous = Thread.getDefaultUncaughtExceptionHandler()
++        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
++            try {
++                val top = error.stackTrace.firstOrNull { it.className.startsWith("com.example.godfident_flutter") }
++                    ?: error.stackTrace.firstOrNull()
++                val where = if (top == null) "unknown" else "${top.className.substringAfterLast('.')}.${top.methodName}:${top.lineNumber}"
++                // The exception MESSAGE is deliberately not stored: it could contain user text.
++                app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
++                    .putLong(K_CRASH_AT, System.currentTimeMillis())
++                    .putString(K_CRASH, "${error.javaClass.simpleName} in $where (thread ${thread.name})")
++                    .commit() // synchronous: the process is about to die
++            } catch (_: Throwable) {
++            }
++            previous?.uncaughtException(thread, error)
++        }
++    }
++
++    fun noteConnected(c: Context) {
++        try { p(c).edit().putLong(K_CONNECTED_AT, System.currentTimeMillis()).apply() } catch (_: Throwable) {}
++    }
++
++    fun noteUnbind(c: Context) {
++        try {
++            val sp = p(c)
++            sp.edit()
++                .putLong(K_UNBIND_AT, System.currentTimeMillis())
++                .putInt(K_UNBIND_COUNT, sp.getInt(K_UNBIND_COUNT, 0) + 1)
++                .apply()
++        } catch (_: Throwable) {}
++    }
++
++    private fun reasonName(r: Int): String = when (r) {
++        ApplicationExitInfo.REASON_ANR -> "anr"
++        ApplicationExitInfo.REASON_CRASH -> "crash"
++        ApplicationExitInfo.REASON_CRASH_NATIVE -> "crash_native"
++        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "dependency_died"
++        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "excessive_resource_usage"
++        ApplicationExitInfo.REASON_EXIT_SELF -> "exit_self"
++        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization_failure"
++        ApplicationExitInfo.REASON_LOW_MEMORY -> "low_memory"
++        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "permission_change"
++        ApplicationExitInfo.REASON_SIGNALED -> "signaled"
++        ApplicationExitInfo.REASON_USER_REQUESTED -> "user_requested"
++        ApplicationExitInfo.REASON_USER_STOPPED -> "user_stopped"
++        ApplicationExitInfo.REASON_OTHER -> "other"
++        ApplicationExitInfo.REASON_UNKNOWN -> "unknown"
++        else -> "code_$r"
++    }
++
++    /** Map for Dart: {a11yConnected, crash, crashAtMs, connectedAtMs, unbindAtMs, unbindCount, exits[], likely}. */
++    fun report(c: Context): Map<String, Any?> {
++        val sp = p(c)
++        val exits = mutableListOf<Map<String, Any?>>()
++        if (Build.VERSION.SDK_INT >= 30) {
++            try {
++                val am = c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
++                for (e in am.getHistoricalProcessExitReasons(c.packageName, 0, 6)) {
++                    exits.add(
++                        mapOf(
++                            "reason" to reasonName(e.reason),
++                            "atMs" to e.timestamp,
++                            "note" to (e.description ?: "")
++                        )
++                    )
++                }
++            } catch (_: Throwable) {
++            }
++        }
++        // The most recent exit that was not the app closing itself tells what most likely happened.
++        val last = exits.firstOrNull { it["reason"] != "exit_self" }?.get("reason") as String?
++        val likely = when (last) {
++            "user_requested", "user_stopped" -> "force_stop"
++            "crash", "crash_native" -> "crash"
++            "anr" -> "anr"
++            "low_memory" -> "memory"
++            "excessive_resource_usage" -> "resources"
++            null -> if (sp.getLong(K_CRASH_AT, 0L) > 0L) "crash" else "unknown"
++            else -> "other"
++        }
++        return mapOf(
++            "a11yConnected" to FocusAccessibilityService.isConnected,
++            "crash" to (sp.getString(K_CRASH, "") ?: ""),
++            "crashAtMs" to sp.getLong(K_CRASH_AT, 0L),
++            "connectedAtMs" to sp.getLong(K_CONNECTED_AT, 0L),
++            "unbindAtMs" to sp.getLong(K_UNBIND_AT, 0L),
++            "unbindCount" to sp.getInt(K_UNBIND_COUNT, 0),
++            "exits" to exits,
++            "likely" to likely
++        )
++    }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosEntryActivity.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosEntryActivity.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosEntryActivity.kt	1970-01-01 03:00:00.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosEntryActivity.kt	2026-10-29 01:28:11.359909466 +0300
+@@ -0,0 +1,28 @@
++package com.example.godfident_flutter
++
++import android.app.Activity
++import android.os.Bundle
++
++/**
++ * Where the notification's "SOS / Get Help" action lands. It is invisible and finishes at once.
++ *
++ *  - Overlay permission granted -> the small confirmation panel appears over whatever app is open.
++ *  - Otherwise                  -> Godfident's own SOS screen opens and asks the same question.
++ *
++ * It never starts SOS: only YES on the confirmation does. It is an Activity (not a broadcast receiver) because
++ * Android 12+ blocks starting screens from a receiver triggered by a notification tap. Its empty task affinity
++ * keeps it from pulling Godfident's task to the front over the app the person is using.
++ */
++class SosEntryActivity : Activity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        try {
++            if (SosService.canDraw(this)) SosService.showConfirm(applicationContext)
++            else SosLauncher.openInApp(applicationContext)
++        } catch (_: Throwable) {
++            try { SosLauncher.openInApp(applicationContext) } catch (_: Throwable) {}
++        }
++        finish()
++        overridePendingTransition(0, 0)
++    }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosNotification.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosNotification.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosNotification.kt	1970-01-01 03:00:00.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosNotification.kt	2026-10-29 01:28:11.357168322 +0300
+@@ -0,0 +1,144 @@
++package com.example.godfident_flutter
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import androidx.core.app.NotificationCompat
++
++/**
++ * The optional persistent SOS notification ("Godfident — Your focus companion" with an SOS / Get Help action),
++ * and the "tap to continue" prompt.
++ *
++ * - Its own channels: it never shares a channel, sound or id with reminders, alarms, the session timer or
++ *   the focus-protection notification.
++ * - The SOS / Get Help action only opens the confirmation (SosEntryActivity); it never starts SOS itself.
++ * - One notification id (ID) for both the discreet notification and the overlay service's foreground
++ *   notification, so the person never sees two.
++ * - Android lets people dismiss this notification or switch its channel off. Nothing here claims otherwise.
++ */
++object SosNotification {
++    const val ID = 4500
++    const val PROMPT_ID = 4502
++    const val CHANNEL = "godfident_sos"                 // the discreet persistent notification
++    const val CHANNEL_BUTTON = "godfident_sos_button"   // only the overlay service's silent notification
++    const val CHANNEL_PROMPT = "godfident_sos_prompt"   // "tap to continue" after YES
++
++    private fun ensureChannels(c: Context) {
++        if (Build.VERSION.SDK_INT < 26) return
++        val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++        if (nm.getNotificationChannel(CHANNEL) == null) {
++            nm.createNotificationChannel(
++                NotificationChannel(CHANNEL, "SOS shortcut", NotificationManager.IMPORTANCE_LOW).apply {
++                    description = "A discreet notification with an SOS / Get Help button"
++                    setShowBadge(false)
++                    setSound(null, null)
++                    enableVibration(false)
++                    lockscreenVisibility = Notification.VISIBILITY_SECRET
++                }
++            )
++        }
++        if (nm.getNotificationChannel(CHANNEL_BUTTON) == null) {
++            nm.createNotificationChannel(
++                NotificationChannel(CHANNEL_BUTTON, "SOS button", NotificationManager.IMPORTANCE_MIN).apply {
++                    description = "Shown while the floating SOS button is on"
++                    setShowBadge(false)
++                    setSound(null, null)
++                    enableVibration(false)
++                    lockscreenVisibility = Notification.VISIBILITY_SECRET
++                }
++            )
++        }
++        if (nm.getNotificationChannel(CHANNEL_PROMPT) == null) {
++            nm.createNotificationChannel(
++                NotificationChannel(CHANNEL_PROMPT, "SOS ready", NotificationManager.IMPORTANCE_HIGH).apply {
++                    description = "Offers a tap to continue when Android did not open Godfident for you"
++                    setShowBadge(false)
++                    lockscreenVisibility = Notification.VISIBILITY_SECRET
++                }
++            )
++        }
++    }
++
++    private fun flags() = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
++
++    /** The notification for id [ID]: the discreet one when enabled, otherwise the minimal service one. */
++    fun build(c: Context): Notification {
++        ensureChannels(c)
++        val persistent = SosPrefs.notificationEnabled(c)
++        val open = PendingIntent.getActivity(
++            c, 4505,
++            Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
++            flags()
++        )
++        val b = NotificationCompat.Builder(c, if (persistent) CHANNEL else CHANNEL_BUTTON)
++            .setSmallIcon(android.R.drawable.ic_menu_help)
++            .setOngoing(true)
++            .setOnlyAlertOnce(true)
++            .setShowWhen(false)
++            .setSilent(true)
++            .setVisibility(NotificationCompat.VISIBILITY_SECRET) // nothing shown on the lock screen
++            .setPriority(if (persistent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_MIN)
++            .setContentIntent(open)
++        if (persistent) {
++            // The action goes through SosEntryActivity: it shows the confirmation, it does NOT start SOS.
++            val entry = PendingIntent.getActivity(
++                c, 4504,
++                Intent(c, SosEntryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
++                flags()
++            )
++            b.setContentTitle("Godfident — Your focus companion")
++            b.addAction(0, "SOS / Get Help", entry)
++        } else {
++            b.setContentTitle("Godfident")
++            b.setContentText("SOS button is on")
++        }
++        return b.build()
++    }
++
++    /**
++     * Makes the notification match the settings: shown when the person turned it on (or the overlay service
++     * needs its own), removed otherwise. Never throws.
++     */
++    fun sync(c: Context) {
++        try {
++            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++            if (SosPrefs.notificationEnabled(c) || SosService.isRunning) nm.notify(ID, build(c)) else nm.cancel(ID)
++        } catch (_: Throwable) {
++        }
++    }
++
++    /** "Your five-minute session is ready": offered only if Android did not bring Godfident forward after YES. */
++    fun postOpenPrompt(c: Context) {
++        ensureChannels(c)
++        val open = PendingIntent.getActivity(
++            c, 4506,
++            Intent(c, MainActivity::class.java).apply {
++                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
++                putExtra(MainActivity.EXTRA_REDIRECT_ROUTE, "/sos")
++            },
++            flags()
++        )
++        val n = NotificationCompat.Builder(c, CHANNEL_PROMPT)
++            .setSmallIcon(android.R.drawable.ic_menu_help)
++            .setContentTitle("Your five-minute session is ready")
++            .setContentText("Tap to open Godfident and begin.")
++            .setAutoCancel(true)
++            .setTimeoutAfter(2L * 60L * 1000L)
++            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
++            .setPriority(NotificationCompat.PRIORITY_HIGH)
++            .setContentIntent(open)
++            .build()
++        (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(PROMPT_ID, n)
++    }
++
++    fun cancelPrompt(c: Context) {
++        try {
++            (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(PROMPT_ID)
++        } catch (_: Throwable) {
++        }
++    }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosPlugin.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosPlugin.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosPlugin.kt	1970-01-01 03:00:00.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosPlugin.kt	2026-10-29 01:29:07.057349630 +0300
+@@ -0,0 +1,150 @@
++package com.example.godfident_flutter
++
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.Build
++import android.provider.Settings
++import androidx.core.app.NotificationManagerCompat
++import io.flutter.embedding.engine.plugins.FlutterPlugin
++import io.flutter.plugin.common.MethodCall
++import io.flutter.plugin.common.MethodChannel
++
++/**
++ * Channel `com.godfident/sos`: settings, permission status and the confirmed-SOS hand-off for the
++ * SOS button / notification (see SosService.kt, SosNotification.kt, SosPrefs.kt).
++ *
++ * It only reads and changes Godfident's own SOS switches and opens Android's own settings pages. It collects
++ * nothing about the screen, other apps or browsing, and contacts nobody.
++ * Registered from MainActivity.configureFlutterEngine, like the other plugins.
++ */
++class SosPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
++
++    companion object {
++        const val CHANNEL = "com.godfident/sos"
++    }
++
++    private var ctx: Context? = null
++    private var channel: MethodChannel? = null
++
++    override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
++        ctx = binding.applicationContext
++        channel = MethodChannel(binding.binaryMessenger, CHANNEL).also { it.setMethodCallHandler(this) }
++    }
++
++    override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
++        channel?.setMethodCallHandler(null)
++        channel = null
++        ctx = null
++    }
++
++    private fun start(c: Context, i: Intent) {
++        c.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
++    }
++
++    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
++        val c = ctx ?: return result.error("no_context", "Not attached", null)
++        try {
++            when (call.method) {
++                "status" -> result.success(status(c))
++
++                // The switch only records what the person WANTS. The button appears once Android allows it.
++                "setButtonEnabled" -> {
++                    val on = call.argument<Boolean>("enabled") ?: false
++                    SosPrefs.setButtonEnabled(c, on)
++                    if (on) SosPrefs.setHiddenUntil(c, 0L)
++                    SosService.applyPrefs(c)
++                    result.success(if (on && !SosService.canDraw(c)) "needs_permission" else "ok")
++                }
++
++                "setNotificationEnabled" -> {
++                    SosPrefs.setNotificationEnabled(c, call.argument<Boolean>("enabled") ?: false)
++                    SosNotification.sync(c)
++                    result.success("ok")
++                }
++
++                // Android's own "Display over other apps" page for Godfident (the supported permission flow).
++                "requestOverlayPermission" -> {
++                    try {
++                        start(c, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${c.packageName}")))
++                    } catch (_: Throwable) {
++                        start(c, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${c.packageName}")))
++                    }
++                    result.success(true)
++                }
++
++                "openNotificationSettings" -> {
++                    val blocked = channelBlocked(c)
++                    val i = if (Build.VERSION.SDK_INT >= 26) {
++                        if (blocked) Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
++                            .putExtra(Settings.EXTRA_CHANNEL_ID, SosNotification.CHANNEL)
++                        else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
++                    } else {
++                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${c.packageName}"))
++                    }
++                    if (Build.VERSION.SDK_INT >= 26) i.putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)
++                    start(c, i)
++                    result.success(true)
++                }
++
++                "hideFor" -> {
++                    val minutes = (call.argument<Number>("minutes") ?: 60).toLong().coerceIn(1L, 24L * 60L)
++                    SosPrefs.setHiddenUntil(c, System.currentTimeMillis() + minutes * 60_000L)
++                    SosService.applyPrefs(c)
++                    result.success(true)
++                }
++
++                "showNow" -> {
++                    SosPrefs.setHiddenUntil(c, 0L)
++                    SosService.applyPrefs(c)
++                    result.success(true)
++                }
++
++                "resetPosition" -> {
++                    SosPrefs.resetPosition(c)
++                    SosService.applyPrefs(c)
++                    result.success(true)
++                }
++
++                // Re-reads the settings and starts / repairs whatever is wanted (e.g. after returning from Android settings).
++                "refresh" -> {
++                    SosService.restoreIfWanted(c)
++                    result.success(true)
++                }
++
++                // True once per confirmed SOS. Reading it clears it, so one YES can start at most one session.
++                "consumePending" -> {
++                    val was = SosPrefs.consumePending(c)
++                    SosNotification.cancelPrompt(c)
++                    result.success(was)
++                }
++
++                else -> result.notImplemented()
++            }
++        } catch (e: Throwable) {
++            result.error("sos_error", e.javaClass.simpleName, null)
++        }
++    }
++
++    private fun channelBlocked(c: Context): Boolean {
++        if (Build.VERSION.SDK_INT < 26) return false
++        return try {
++            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
++            val ch = nm.getNotificationChannel(SosNotification.CHANNEL)
++            ch != null && ch.importance == android.app.NotificationManager.IMPORTANCE_NONE
++        } catch (_: Throwable) {
++            false
++        }
++    }
++
++    private fun status(c: Context): Map<String, Any?> = mapOf(
++        "overlayGranted" to SosService.canDraw(c),
++        "buttonEnabled" to SosPrefs.buttonEnabled(c),
++        "buttonRunning" to (SosService.isRunning && SosService.buttonShowing),
++        "notificationEnabled" to SosPrefs.notificationEnabled(c),
++        "notificationsAllowed" to NotificationManagerCompat.from(c).areNotificationsEnabled(),
++        "channelBlocked" to channelBlocked(c),
++        "hiddenUntilMs" to SosPrefs.hiddenUntil(c),
++        "lastError" to SosPrefs.lastError(c)
++    )
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosPrefs.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosPrefs.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosPrefs.kt	1970-01-01 03:00:00.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosPrefs.kt	2026-10-29 01:28:11.355363200 +0300
+@@ -0,0 +1,107 @@
++package com.example.godfident_flutter
++
++import android.content.Context
++import android.content.Intent
++import android.os.Handler
++import android.os.Looper
++
++/**
++ * SOS settings and the one-shot "the person confirmed SOS" flag, kept in a private SharedPreferences file.
++ *
++ * Privacy: this stores only switches, the button's screen position and a timestamp. It never stores what
++ * the person was doing, which app was open, or anything about a temptation, and nothing here is sent anywhere.
++ */
++object SosPrefs {
++    private const val PREFS = "godfident_sos"
++    private const val K_BUTTON = "button_enabled"
++    private const val K_NOTIF = "notification_enabled"
++    private const val K_SIDE = "side"                 // 0 = left edge, 1 = right edge
++    private const val K_Y = "y_fraction"              // 0..1 of the free screen height
++    private const val K_HIDDEN_UNTIL = "hidden_until_ms"
++    private const val K_PENDING_AT = "pending_at_ms"
++    private const val K_ERROR = "last_error"
++
++    /** A confirmation older than this is ignored (the app never came forward, so do not start a stale session). */
++    const val PENDING_MAX_AGE_MS = 2L * 60L * 1000L
++
++    private fun p(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++
++    // Both features are OFF until the person turns them on: nothing appears over other apps by surprise.
++    fun buttonEnabled(c: Context) = p(c).getBoolean(K_BUTTON, false)
++    fun setButtonEnabled(c: Context, on: Boolean) = p(c).edit().putBoolean(K_BUTTON, on).apply()
++
++    fun notificationEnabled(c: Context) = p(c).getBoolean(K_NOTIF, false)
++    fun setNotificationEnabled(c: Context, on: Boolean) = p(c).edit().putBoolean(K_NOTIF, on).apply()
++
++    fun side(c: Context) = p(c).getInt(K_SIDE, 1)
++    fun yFraction(c: Context) = p(c).getFloat(K_Y, 0.45f)
++    fun savePosition(c: Context, side: Int, yFraction: Float) =
++        p(c).edit().putInt(K_SIDE, side).putFloat(K_Y, yFraction).apply()
++    fun resetPosition(c: Context) = p(c).edit().remove(K_SIDE).remove(K_Y).apply()
++
++    fun hiddenUntil(c: Context) = p(c).getLong(K_HIDDEN_UNTIL, 0L)
++    fun setHiddenUntil(c: Context, atMs: Long) = p(c).edit().putLong(K_HIDDEN_UNTIL, atMs).apply()
++
++    fun lastError(c: Context) = p(c).getString(K_ERROR, "") ?: ""
++    fun setError(c: Context, e: String) = p(c).edit().putString(K_ERROR, e).apply()
++    fun clearError(c: Context) = p(c).edit().remove(K_ERROR).apply()
++
++    // ── "SOS confirmed" hand-off to Dart ─────────────────────────────
++    fun markPending(c: Context) {
++        p(c).edit().putLong(K_PENDING_AT, System.currentTimeMillis()).commit()
++    }
++
++    /** True while a confirmation is waiting to be picked up by the app. */
++    fun pendingWaiting(c: Context): Boolean {
++        val at = p(c).getLong(K_PENDING_AT, 0L)
++        return at > 0L && System.currentTimeMillis() - at in 0..PENDING_MAX_AGE_MS
++    }
++
++    /** Reads AND clears the confirmation, so one tap can start at most one session. */
++    @Synchronized
++    fun consumePending(c: Context): Boolean {
++        val waiting = pendingWaiting(c)
++        p(c).edit().remove(K_PENDING_AT).commit()
++        return waiting
++    }
++}
++
++/** Opens Godfident for SOS. Always call with the application context. */
++object SosLauncher {
++    /** Delay before "tap to continue" is offered, if Godfident has not come forward by itself. */
++    private const val PROMPT_AFTER_MS = 3_500L
++
++    private fun appIntent(c: Context) = Intent(c, MainActivity::class.java).apply {
++        // Same flags the existing blocking code uses to bring Godfident to the front.
++        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
++        putExtra(MainActivity.EXTRA_REDIRECT_ROUTE, "/sos")
++    }
++
++    /**
++     * Opens the in-app SOS screen WITHOUT confirming anything: it shows its own "Ready to refocus?"
++     * question. Used when the overlay cannot be shown (permission missing).
++     */
++    fun openInApp(c: Context) {
++        c.startActivity(appIntent(c))
++    }
++
++    /**
++     * The person pressed YES. Records the confirmation and brings Godfident forward; the app starts the
++     * five-minute session when it picks the confirmation up (SosScreen -> SosPlugin.consumePending).
++     * If Android does not let Godfident come forward, a notification offers a tap to continue.
++     */
++    fun startConfirmed(c: Context) {
++        SosPrefs.markPending(c)
++        try {
++            c.startActivity(appIntent(c))
++        } catch (_: Throwable) {
++            // handled by the delayed check below
++        }
++        Handler(Looper.getMainLooper()).postDelayed({
++            try {
++                if (SosPrefs.pendingWaiting(c)) SosNotification.postOpenPrompt(c)
++            } catch (_: Throwable) {
++            }
++        }, PROMPT_AFTER_MS)
++    }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosService.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosService.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/SosService.kt	1970-01-01 03:00:00.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/SosService.kt	2026-10-29 01:29:25.082534184 +0300
+@@ -0,0 +1,500 @@
++package com.example.godfident_flutter
++
++import android.animation.ValueAnimator
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.res.Configuration
++import android.graphics.Canvas
++import android.graphics.LinearGradient
++import android.graphics.Paint
++import android.graphics.PixelFormat
++import android.graphics.Shader
++import android.graphics.Typeface
++import android.graphics.drawable.GradientDrawable
++import android.os.Build
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import android.os.SystemClock
++import android.provider.Settings
++import android.view.Gravity
++import android.view.MotionEvent
++import android.view.View
++import android.view.ViewConfiguration
++import android.view.WindowManager
++import android.widget.LinearLayout
++import android.widget.TextView
++import androidx.core.content.ContextCompat
++import kotlin.math.hypot
++import kotlin.math.max
++
++/**
++ * The floating SOS button and its confirmation panel: real Android system-overlay windows
++ * (TYPE_APPLICATION_OVERLAY), not Flutter widgets.
++ *
++ * How accidental activation is prevented (the required default):
++ *  1. Tapping the button only opens a compact panel. Nothing starts, nothing is restricted, the app below is
++ *     not interrupted. Dragging the button is detected by a touch-slop check and NEVER opens the panel.
++ *  2. The panel asks "Ready to refocus?". Only "YES, START SOS" continues (see [SosLauncher.startConfirmed]).
++ *     "Cancel", tapping outside the panel, or doing nothing for ~7 seconds just closes it. Time-out never
++ *     activates SOS.
++ *  3. Duplicate taps are ignored while a panel is open or a YES is being handled.
++ *
++ * One service hosts the button, so there is never more than one overlay. It runs as a foreground service
++ * (specialUse, like the other Godfident services). If the overlay permission is missing or revoked the
++ * service stops itself and records why ([SosPrefs.lastError]) instead of crashing or leaving a stale window.
++ */
++class SosService : Service() {
++
++    companion object {
++        const val ACTION_START = "com.example.godfident_flutter.SOS_SERVICE_START"
++        const val ACTION_CONFIRM = "com.example.godfident_flutter.SOS_SERVICE_CONFIRM"
++
++        const val ERR_PERMISSION = "overlay_permission"
++        const val ERR_OVERLAY = "overlay_failed"
++        const val ERR_FOREGROUND = "foreground_start_failed"
++
++        private const val CONFIRM_TIMEOUT_MS = 7_000L // brief: dismiss after roughly 5-8 seconds
++        private const val BUTTON_DP = 44
++
++        @Volatile var isRunning = false
++        @Volatile var buttonShowing = false
++
++        fun canDraw(c: Context): Boolean = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(c)
++
++        /**
++         * Starts the button if the person wants it and Android allows it; stops it otherwise. Called after any
++         * setting changes. Never throws.
++         */
++        fun applyPrefs(c: Context) {
++            try {
++                if (SosPrefs.buttonEnabled(c)) {
++                    if (!canDraw(c)) {
++                        SosPrefs.setError(c, ERR_PERMISSION)
++                        stopIfRunning(c)
++                    } else {
++                        ContextCompat.startForegroundService(c, Intent(c, SosService::class.java).setAction(ACTION_START))
++                    }
++                } else {
++                    SosPrefs.clearError(c)
++                    stopIfRunning(c)
++                }
++            } catch (_: Throwable) {
++                SosPrefs.setError(c, ERR_FOREGROUND)
++            }
++            SosNotification.sync(c)
++        }
++
++        /**
++         * Brings the button (and optionally the notification) back when it should be there: after a restart,
++         * when the app opens, after the person grants the overlay permission. Also notices a revoked
++         * permission. Never throws.
++         */
++        fun restoreIfWanted(c: Context, includeNotification: Boolean = true) {
++            try {
++                if (SosPrefs.buttonEnabled(c)) {
++                    if (!canDraw(c)) {
++                        SosPrefs.setError(c, ERR_PERMISSION) // revoked (or never granted): say so, do not pretend
++                        stopIfRunning(c)
++                    } else if (!isRunning) {
++                        ContextCompat.startForegroundService(c, Intent(c, SosService::class.java).setAction(ACTION_START))
++                    }
++                }
++            } catch (_: Throwable) {
++                // Android refused a background start; the next app open or heartbeat tries again.
++            }
++            if (includeNotification) SosNotification.sync(c)
++        }
++
++        /** Shows the confirmation panel (used by the notification's SOS / Get Help action). */
++        fun showConfirm(c: Context) {
++            ContextCompat.startForegroundService(c, Intent(c, SosService::class.java).setAction(ACTION_CONFIRM))
++        }
++
++        private fun stopIfRunning(c: Context) {
++            try { c.stopService(Intent(c, SosService::class.java)) } catch (_: Throwable) {}
++        }
++    }
++
++    private val handler = Handler(Looper.getMainLooper())
++    private lateinit var wm: WindowManager
++    private var button: View? = null
++    private var buttonLp: WindowManager.LayoutParams? = null
++    private var panel: View? = null
++    private var snapAnim: ValueAnimator? = null
++
++    /** YES was pressed and is being handled: further taps are ignored. */
++    private var confirming = false
++    private var lastTapAt = 0L
++
++    private val autoDismiss = Runnable { dismissPanel() }
++    private val unhide = Runnable {
++        try { ensureButton() } catch (_: Throwable) {}
++    }
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onCreate() {
++        super.onCreate()
++        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
++        try { ServiceHealth.install(this) } catch (_: Throwable) {}
++    }
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        // startForeground first, always (Android crashes the app if it is skipped after startForegroundService).
++        try {
++            startForeground(SosNotification.ID, SosNotification.build(this))
++            isRunning = true
++        } catch (_: Throwable) {
++            SosPrefs.setError(this, ERR_FOREGROUND)
++            stopSelf()
++            return START_NOT_STICKY
++        }
++        if (!canDraw(this)) {
++            SosPrefs.setError(this, ERR_PERMISSION)
++            stopSelf()
++            return START_NOT_STICKY
++        }
++        try {
++            when (intent?.action) {
++                ACTION_CONFIRM -> {
++                    ensureButton()
++                    showPanel()
++                }
++                else -> ensureButton()
++            }
++        } catch (_: Throwable) {
++            // Typically BadTokenException: the overlay permission was taken away in the meantime.
++            SosPrefs.setError(this, if (canDraw(this)) ERR_OVERLAY else ERR_PERMISSION)
++            stopSelf()
++            return START_NOT_STICKY
++        }
++        // Nothing to show (button turned off, no panel): do not linger.
++        if (!SosPrefs.buttonEnabled(this) && panel == null) stopSelf()
++        return START_STICKY
++    }
++
++    override fun onConfigurationChanged(newConfig: Configuration) {
++        super.onConfigurationChanged(newConfig)
++        // Rotation / fold: re-place the button inside the new screen and close any open panel.
++        try {
++            dismissPanel()
++            if (button != null) placeButton()
++        } catch (_: Throwable) {
++        }
++    }
++
++    override fun onDestroy() {
++        handler.removeCallbacksAndMessages(null)
++        snapAnim?.cancel()
++        removeButton()
++        panel?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
++        panel = null
++        isRunning = false
++        buttonShowing = false
++        if (Build.VERSION.SDK_INT >= 24) {
++            stopForeground(STOP_FOREGROUND_REMOVE)
++        } else {
++            @Suppress("DEPRECATION")
++            stopForeground(true)
++        }
++        // Re-post the discreet notification if the person still wants it (it was the foreground notification).
++        SosNotification.sync(this)
++        super.onDestroy()
++    }
++
++    // ───────────── the button ─────────────
++
++    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
++    private fun screenW() = resources.displayMetrics.widthPixels
++    private fun screenH() = resources.displayMetrics.heightPixels
++
++    @Suppress("DEPRECATION")
++    private fun overlayType(): Int =
++        if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++        else WindowManager.LayoutParams.TYPE_PHONE
++
++    /** Adds the button, removes it, or schedules its return, according to the settings. */
++    private fun ensureButton() {
++        handler.removeCallbacks(unhide)
++        if (!SosPrefs.buttonEnabled(this)) {
++            removeButton()
++            return
++        }
++        val now = System.currentTimeMillis()
++        val hiddenUntil = SosPrefs.hiddenUntil(this)
++        if (hiddenUntil > now) {
++            // "Hide for a while": gone now, back by itself.
++            removeButton()
++            handler.postDelayed(unhide, hiddenUntil - now + 200L)
++            return
++        }
++        if (button != null) placeButton() else addButton()
++    }
++
++    private fun addButton() {
++        val size = dp(BUTTON_DP)
++        val v = SosButtonView(this)
++        val lp = WindowManager.LayoutParams(
++            size, size, overlayType(),
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++            PixelFormat.TRANSLUCENT
++        )
++        lp.gravity = Gravity.TOP or Gravity.START
++        positionFromPrefs(lp, size)
++        v.setOnTouchListener(DragOrTap())
++        wm.addView(v, lp) // may throw if the permission vanished: handled by the caller
++        button = v
++        buttonLp = lp
++        buttonShowing = true
++        SosPrefs.clearError(this)
++    }
++
++    private fun removeButton() {
++        snapAnim?.cancel()
++        button?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
++        button = null
++        buttonLp = null
++        buttonShowing = false
++    }
++
++    private fun positionFromPrefs(lp: WindowManager.LayoutParams, size: Int) {
++        val maxX = (screenW() - size).coerceAtLeast(0)
++        val maxY = (screenH() - size).coerceAtLeast(0)
++        lp.x = if (SosPrefs.side(this) == 0) 0 else maxX
++        lp.y = (SosPrefs.yFraction(this) * maxY).toInt().coerceIn(0, maxY)
++    }
++
++    private fun placeButton() {
++        val v = button ?: return
++        val lp = buttonLp ?: return
++        positionFromPrefs(lp, lp.width)
++        try { wm.updateViewLayout(v, lp) } catch (_: Throwable) {}
++    }
++
++    /** After a drag: glide to the nearest side edge and remember the place. */
++    private fun snapToEdge() {
++        val v = button ?: return
++        val lp = buttonLp ?: return
++        val size = lp.width
++        val maxY = (screenH() - size).coerceAtLeast(1)
++        val toRight = lp.x + size / 2 > screenW() / 2
++        val targetX = if (toRight) (screenW() - size).coerceAtLeast(0) else 0
++        SosPrefs.savePosition(this, if (toRight) 1 else 0, (lp.y.toFloat() / maxY).coerceIn(0f, 1f))
++        snapAnim?.cancel()
++        snapAnim = ValueAnimator.ofInt(lp.x, targetX).apply {
++            duration = 160
++            addUpdateListener { a ->
++                lp.x = a.animatedValue as Int
++                try { wm.updateViewLayout(v, lp) } catch (_: Throwable) { cancel() }
++            }
++            start()
++        }
++    }
++
++    /**
++     * Separates a drag from a tap. Once the finger has moved further than the touch slop the gesture is a drag
++     * for good: it moves the button and, on release, can never count as a tap.
++     */
++    private inner class DragOrTap : View.OnTouchListener {
++        private val slop = max(ViewConfiguration.get(this@SosService).scaledTouchSlop, dp(8))
++        private var downX = 0f
++        private var downY = 0f
++        private var startX = 0
++        private var startY = 0
++        private var downAt = 0L
++        private var dragging = false
++
++        override fun onTouch(v: View, e: MotionEvent): Boolean {
++            val lp = buttonLp ?: return false
++            when (e.actionMasked) {
++                MotionEvent.ACTION_DOWN -> {
++                    snapAnim?.cancel()
++                    downX = e.rawX; downY = e.rawY
++                    startX = lp.x; startY = lp.y
++                    downAt = e.eventTime
++                    dragging = false
++                    v.alpha = 1f
++                    return true
++                }
++                MotionEvent.ACTION_MOVE -> {
++                    val dx = e.rawX - downX
++                    val dy = e.rawY - downY
++                    if (!dragging && hypot(dx, dy) > slop) dragging = true
++                    if (dragging) {
++                        val maxX = (screenW() - lp.width).coerceAtLeast(0)
++                        val maxY = (screenH() - lp.height).coerceAtLeast(0)
++                        lp.x = (startX + dx).toInt().coerceIn(0, maxX)
++                        lp.y = (startY + dy).toInt().coerceIn(0, maxY)
++                        try { wm.updateViewLayout(v, lp) } catch (_: Throwable) {}
++                    }
++                    return true
++                }
++                MotionEvent.ACTION_UP -> {
++                    v.alpha = 0.9f
++                    if (dragging) {
++                        snapToEdge() // a drag NEVER opens the confirmation
++                    } else if (e.eventTime - downAt < 700L) {
++                        v.performClick()
++                        onButtonTapped()
++                    }
++                    dragging = false
++                    return true
++                }
++                MotionEvent.ACTION_CANCEL -> {
++                    v.alpha = 0.9f
++                    if (dragging) snapToEdge()
++                    dragging = false
++                    return true
++                }
++            }
++            return false
++        }
++    }
++
++    private fun onButtonTapped() {
++        val now = SystemClock.elapsedRealtime()
++        // Duplicate taps: ignored while a panel is open, a YES is being handled, or right after the last tap.
++        if (panel != null || confirming || now - lastTapAt < 600L) return
++        lastTapAt = now
++        try { showPanel() } catch (_: Throwable) {}
++    }
++
++    // ───────────── the confirmation panel ─────────────
++
++    private fun showPanel() {
++        if (panel != null) return
++        val root = buildPanel()
++        val lp = WindowManager.LayoutParams(
++            minOf(screenW() - dp(32), dp(360)), WindowManager.LayoutParams.WRAP_CONTENT, overlayType(),
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
++                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
++                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++            PixelFormat.TRANSLUCENT
++        )
++        lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
++        lp.y = dp(96)
++        wm.addView(root, lp)
++        panel = root
++        // No answer: close by itself. This NEVER starts SOS.
++        handler.removeCallbacks(autoDismiss)
++        handler.postDelayed(autoDismiss, CONFIRM_TIMEOUT_MS)
++    }
++
++    private fun buildPanel(): View {
++        val card = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dp(20), dp(18), dp(20), dp(10))
++            background = GradientDrawable().apply {
++                setColor(0xFFFAF6EC.toInt())                 // Godfident ivory
++                cornerRadius = dp(20).toFloat()
++                setStroke(dp(1), 0xFFC79A45.toInt())         // Godfident gold
++            }
++            elevation = dp(10).toFloat()
++            isClickable = true
++            // A touch outside the panel closes it (nothing starts).
++            setOnTouchListener { _, e ->
++                if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) { dismissPanel(); true } else false
++            }
++        }
++        fun lpTop(top: Int) = LinearLayout.LayoutParams(
++            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
++        ).apply { topMargin = dp(top) }
++
++        card.addView(TextView(this).apply {
++            text = "Ready to refocus?"
++            textSize = 19f
++            typeface = Typeface.DEFAULT_BOLD
++            setTextColor(0xFF1B2A4C.toInt())
++        }, lpTop(0))
++        card.addView(TextView(this).apply {
++            text = "Start your five-minute session and reconnect with God."
++            textSize = 15f
++            setTextColor(0xFF666B7C.toInt())
++        }, lpTop(6))
++        card.addView(TextView(this).apply {
++            text = "YES, START SOS"
++            textSize = 15f
++            typeface = Typeface.DEFAULT_BOLD
++            gravity = Gravity.CENTER
++            minHeight = dp(52)
++            setTextColor(0xFF1B2A4C.toInt())
++            background = GradientDrawable(
++                GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFFD9B36C.toInt(), 0xFFC79A45.toInt())
++            ).apply { cornerRadius = dp(14).toFloat() }
++            isClickable = true
++            setOnClickListener { onYes() }
++        }, lpTop(16))
++        card.addView(TextView(this).apply {
++            text = "Cancel — keep doing what I’m doing"
++            textSize = 14f
++            typeface = Typeface.DEFAULT_BOLD
++            gravity = Gravity.CENTER
++            minHeight = dp(48)
++            setTextColor(0xFFA9803B.toInt())
++            isClickable = true
++            setOnClickListener { dismissPanel() }
++        }, lpTop(4))
++        card.addView(TextView(this).apply {
++            text = "This closes by itself. Nothing starts unless you tap YES."
++            textSize = 11f
++            gravity = Gravity.CENTER
++            setTextColor(0xFF8A8D9C.toInt())
++        }, lpTop(0))
++        return card
++    }
++
++    private fun onYes() {
++        if (confirming) return // a second tap on YES is ignored
++        confirming = true
++        handler.removeCallbacks(autoDismiss)
++        // Launch while the panel is still on screen: an app with a visible window may bring its screen forward.
++        SosLauncher.startConfirmed(applicationContext)
++        handler.postDelayed({
++            confirming = false
++            dismissPanel()
++        }, 700L)
++    }
++
++    private fun dismissPanel() {
++        handler.removeCallbacks(autoDismiss)
++        panel?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
++        panel = null
++        // Opened only for the notification and the button is off: nothing left to host.
++        if (!confirming && !SosPrefs.buttonEnabled(this)) stopSelf()
++    }
++}
++
++/** The small gold button: a gold disc with an ivory cross. Drawn here so no image asset is needed. */
++private class SosButtonView(context: Context) : View(context) {
++    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0xFFFAF6EC.toInt() }
++    private val glyph = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.STROKE
++        strokeCap = Paint.Cap.ROUND
++        color = 0xFFFAF6EC.toInt()
++    }
++
++    init {
++        contentDescription = "Godfident SOS. Tap to ask for a five-minute refocus."
++        alpha = 0.9f
++        isClickable = true
++    }
++
++    override fun performClick(): Boolean = super.performClick()
++
++    override fun onDraw(canvas: Canvas) {
++        val w = width.toFloat()
++        val r = w / 2f
++        fill.shader = LinearGradient(0f, 0f, 0f, w, 0xFFD9B36C.toInt(), 0xFFA9803B.toInt(), Shader.TileMode.CLAMP)
++        canvas.drawCircle(r, r, r - 1f, fill)
++        rim.strokeWidth = w * 0.04f
++        canvas.drawCircle(r, r, r - w * 0.07f, rim)
++        glyph.strokeWidth = w * 0.09f
++        val a = w * 0.22f
++        canvas.drawLine(r, r - a, r, r + a * 1.15f, glyph)
++        canvas.drawLine(r - a * 0.72f, r - a * 0.2f, r + a * 0.72f, r - a * 0.2f, glyph)
++    }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/WebsiteBlockVpnService.kt godfident/android/app/src/main/kotlin/com/example/godfident_flutter/WebsiteBlockVpnService.kt
+--- godfident_orig/android/app/src/main/kotlin/com/example/godfident_flutter/WebsiteBlockVpnService.kt	2026-10-28 14:14:53.000000000 +0300
++++ godfident/android/app/src/main/kotlin/com/example/godfident_flutter/WebsiteBlockVpnService.kt	2026-10-29 01:26:23.189830443 +0300
+@@ -18,7 +18,9 @@
+ import java.net.DatagramSocket
+ import java.net.InetAddress
+ import java.util.concurrent.ExecutorService
+-import java.util.concurrent.Executors
++import java.util.concurrent.LinkedBlockingQueue
++import java.util.concurrent.ThreadPoolExecutor
++import java.util.concurrent.TimeUnit
+ 
+ /**
+  * Real website blocking.
+@@ -236,7 +238,12 @@
+         isRunning = true
+         getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ACTIVE, true).apply()
+         scheduleWatchdog(this)
+-        pool = Executors.newCachedThreadPool()
++        // Bounded pool (was unbounded): a burst of DNS lookups while the network is down could otherwise create
++        // hundreds of threads, run out of memory and crash the whole app (taking the accessibility service with it).
++        // When the queue is full the oldest waiting lookup is dropped; the app simply retries it.
++        pool = ThreadPoolExecutor(
++            8, 32, 30L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(256), ThreadPoolExecutor.DiscardOldestPolicy()
++        ).also { it.allowCoreThreadTimeOut(true) }
+         worker = Thread({ runLoop(pfd) }, "godfident-dns").also { it.start() }
+         return START_STICKY
+     }
+@@ -291,8 +298,8 @@
+             val packet = buf.copyOf(len)
+             try {
+                 handlePacket(packet, output, prefs)
+-            } catch (_: Exception) {
+-                // malformed packet: drop it
++            } catch (_: Throwable) {
++                // malformed packet (or an Error such as out-of-memory): drop it, keep the filter running
+             }
+         }
+     }
+@@ -333,9 +340,13 @@
+             writeReply(out, dstIp, srcIp, srcPort, reply)
+         } else {
+             pool?.execute {
+-                // If no resolver answers, fail fast (SERVFAIL) instead of leaving the app hanging.
+-                val reply = forward(dns) ?: buildServFail(dns, parsed.second)
+-                writeReply(out, dstIp, srcIp, srcPort, reply)
++                // Nothing may escape a pool thread: an uncaught Throwable there crashes the whole app.
++                try {
++                    // If no resolver answers, fail fast (SERVFAIL) instead of leaving the app hanging.
++                    val reply = forward(dns) ?: buildServFail(dns, parsed.second)
++                    writeReply(out, dstIp, srcIp, srcPort, reply)
++                } catch (_: Throwable) {
++                }
+             }
+         }
+     }
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/app.dart godfident/lib/app.dart
+--- godfident_orig/lib/app.dart	2026-10-28 14:14:55.000000000 +0300
++++ godfident/lib/app.dart	2026-10-29 01:30:20.294200852 +0300
+@@ -12,6 +12,7 @@
+ import 'providers/scheduled_focus_provider.dart';
+ import 'services/native_alarm.dart';
+ import 'services/native_session.dart';
++import 'services/sos_session.dart';
+ import 'services/prayer_notifications.dart';
+ import 'services/theme_controller.dart';
+ import 'services/focus_session_manager.dart';
+@@ -22,6 +23,14 @@
+ /// Opens the page a reminder points to. Routes carrying `focus=1` first start a
+ /// quick normal Focus session (reading -> Bible tab, both -> Home).
+ Future<void> handleReminderRoute(GoRouter router, String route) async {
++  // SOS (floating button, SOS notification or its "tap to continue"): open the SOS screen. Handled BEFORE
++  // anything else so it never silences an alarm. The screen itself decides whether a confirmed start is
++  // waiting; opening this route alone never starts a session.
++  if (route == '/sos') {
++    SosSession.instance.nativeLaunchRequested();
++    router.go('/sos');
++    return;
++  }
+   try {
+     NativeAlarm.stopSound();
+   } catch (_) {}
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/core/router.dart godfident/lib/core/router.dart
+--- godfident_orig/lib/core/router.dart	2026-10-28 14:14:57.000000000 +0300
++++ godfident/lib/core/router.dart	2026-10-29 01:30:20.293837959 +0300
+@@ -39,6 +39,8 @@
+ import '../screens/music/music_screen.dart';
+ import '../screens/video/video_library_screen.dart';
+ import '../screens/video/video_player_screen.dart';
++import '../screens/sos/sos_screen.dart';
++import '../screens/sos/sos_settings_screen.dart';
+ import '../screens/settings/edit_profile_screen.dart';
+ import '../screens/settings/profile_screen.dart';
+ import '../screens/settings/change_password_screen.dart';
+@@ -78,6 +80,9 @@
+         ),
+       ),
+ 
++      // SOS rescue: full screen, outside the bottom-bar shell, so nothing else competes for attention.
++      GoRoute(path: '/sos', builder: (_, __) => const SosScreen()),
++
+       ShellRoute(
+         builder: (context, state, child) => ShellScaffold(child: child),
+         routes: [
+@@ -237,6 +242,9 @@
+             ],
+           ),
+ 
++          // SOS button + notification settings
++          GoRoute(path: '/sos-settings', builder: (_, __) => const SosSettingsScreen()),
++
+           // Notification settings
+           GoRoute(
+             path: '/notification-settings',
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/screens/focus/permissions_screen.dart godfident/lib/screens/focus/permissions_screen.dart
+--- godfident_orig/lib/screens/focus/permissions_screen.dart	2026-10-28 14:14:58.000000000 +0300
++++ godfident/lib/screens/focus/permissions_screen.dart	2026-10-29 10:21:34.597864229 +0300
+@@ -1,5 +1,6 @@
+ import 'package:flutter/material.dart';
+ import '../../core/theme.dart';
++import '../../services/focus_blocking_service.dart';
+ import '../../services/native_session.dart';
+ import '../../services/permissions_service.dart';
+ 
+@@ -13,6 +14,7 @@
+ 
+ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindingObserver {
+   List<PermissionItem>? _items;
++  Map<String, dynamic> _health = const {};
+ 
+   @override
+   void initState() {
+@@ -34,7 +36,11 @@
+ 
+   Future<void> _load() async {
+     final items = await PermissionsService.instance.snapshot();
+-    if (mounted) setState(() => _items = items);
++    final health = await FocusBlockingService.instance.serviceHealth();
++    if (mounted) setState(() {
++      _items = items;
++      _health = health;
++    });
+   }
+ 
+   Future<void> _ask(PermissionItem p) async {
+@@ -86,6 +92,49 @@
+     await _load();
+   }
+ 
++  /// If Godfident Focus (the Accessibility service) is off, says what Android recorded about why.
++  /// Read from the phone only; nothing is sent anywhere.
++  Widget _healthCard(List<PermissionItem> items) {
++    final a11yOn = items.any((p) => p.id == 'accessibility' && p.granted);
++    final likely = '${_health['likely'] ?? 'unknown'}';
++    final unbinds = (_health['unbindCount'] as num?)?.toInt() ?? 0;
++    if (a11yOn && unbinds == 0 && likely != 'crash') return const SizedBox.shrink();
++    final crash = '${_health['crash'] ?? ''}';
++    final why = switch (likely) {
++      'force_stop' =>
++        'Android recorded Godfident being force-stopped. That switches Godfident Focus off. It happens when you swipe the app away on some phones, or when a phone cleaner / battery manager (Phone Master, Optimizer, Security) closes it.',
++      'crash' =>
++        'Godfident closed because of an error${crash.isEmpty ? '' : ' ($crash)'}. Android switches Godfident Focus off after that. Please report this line so it can be fixed.',
++      'anr' => 'Godfident stopped responding and Android closed it, which switches Godfident Focus off.',
++      'memory' => 'Android closed Godfident to free memory. Allow it to run in the background below.',
++      'resources' => 'Android closed Godfident for using too many resources.',
++      _ => 'Android has not recorded a reason. On many phones the battery manager switches accessibility services off.',
++    };
++    return Container(
++      margin: const EdgeInsets.only(bottom: 14),
++      padding: const EdgeInsets.all(14),
++      decoration: BoxDecoration(
++        color: AppTheme.navySurface,
++        borderRadius: BorderRadius.circular(16),
++        border: Border.all(color: AppTheme.danger.withValues(alpha: 0.5)),
++      ),
++      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++        Row(children: [
++          Icon(Icons.info_outline, color: AppTheme.danger, size: 20),
++          const SizedBox(width: 8),
++          const Text('Why Godfident Focus switches off', style: TextStyle(fontWeight: FontWeight.w700)),
++        ]),
++        const SizedBox(height: 6),
++        Text(why, style: TextStyle(fontSize: 12.5, height: 1.4, color: AppTheme.textSecondary)),
++        const SizedBox(height: 6),
++        Text(
++          'To keep it on: allow Auto-start and background activity below, lock Godfident in your recent apps, and exclude it from any cleaner or battery saver.',
++          style: TextStyle(fontSize: 12.5, height: 1.4, color: AppTheme.textSecondary),
++        ),
++      ]),
++    );
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final items = _items;
+@@ -107,6 +156,7 @@
+                   style: TextStyle(color: AppTheme.textSecondary),
+                 ),
+               ),
++              _healthCard(items),
+               for (final p in items)
+                 Container(
+                   margin: const EdgeInsets.only(bottom: 10),
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/screens/settings/profile_screen.dart godfident/lib/screens/settings/profile_screen.dart
+--- godfident_orig/lib/screens/settings/profile_screen.dart	2026-10-28 14:14:58.000000000 +0300
++++ godfident/lib/screens/settings/profile_screen.dart	2026-10-29 01:30:20.295002185 +0300
+@@ -96,6 +96,7 @@
+                 _Row(Icons.apps_rounded, 'App restrictions', null, AppTheme.emerald, () => context.push('/focus/apps')),
+                 _Row(Icons.language_rounded, 'Safe Browsing', null, AppTheme.emerald, () => context.push('/focus/websites')),
+                 _Row(Icons.verified_user_outlined, 'Permissions', 'What Android must allow for protection to work', AppTheme.goldDark, () => context.push('/focus/permissions')),
++                _Row(Icons.support_rounded, 'SOS & Get Help', 'A button for the moments you need to refocus', AppTheme.accentPink, () => context.push('/sos-settings')),
+               ]),
+               _group('My tools', [
+                 _Row(Icons.volunteer_activism_outlined, 'Prayer', 'Requests, answered prayers and reminders', AppTheme.gold, () => context.push('/prayer')),
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/screens/sos/sos_screen.dart godfident/lib/screens/sos/sos_screen.dart
+--- godfident_orig/lib/screens/sos/sos_screen.dart	1970-01-01 03:00:00.000000000 +0300
++++ godfident/lib/screens/sos/sos_screen.dart	2026-10-29 01:32:45.046232968 +0300
+@@ -0,0 +1,637 @@
++import 'dart:async';
++import 'dart:math' as math;
++import 'dart:ui' show FontFeature;
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:go_router/go_router.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++import '../../core/theme.dart';
++import '../../core/widgets/progress_ring.dart' show ProgressRing;
++import '../../providers/restriction_provider.dart';
++import '../../providers/video_provider.dart';
++import '../../repositories/bible_repository.dart';
++import '../../services/focus_session_manager.dart';
++import '../../services/restriction_store.dart';
++import '../../services/session_ticker.dart';
++import '../../services/sos_service.dart';
++import '../../services/sos_session.dart';
++import '../../services/website_protection_service.dart';
++
++enum _Phase { resolving, asking, starting, active, ended, failed }
++
++/// What protection is REALLY running, shown to the person as it is (never assumed).
++class _Protection {
++  final bool appsBlocking; // the session is really blocking apps
++  final bool appsChosen; // apps (or "only Godfident") are configured at all
++  final bool webRunning; // Safe Browsing filter is running now
++  final bool webWanted; // ... is switched on but not running
++  const _Protection({required this.appsBlocking, required this.appsChosen, required this.webRunning, required this.webWanted});
++}
++
++/// The SOS rescue screen (`/sos`).
++///
++/// Opening it NEVER starts anything by itself. A session starts only after an explicit YES:
++///  - YES on the floating panel / notification flow (the phone leaves a one-shot confirmation, picked up in [_resolve]), or
++///  - YES on this screen's own "Ready to refocus?" question (in-app entry).
++/// If a session is already running (SOS or normal) the screen simply shows it; it never starts a second one.
++class SosScreen extends ConsumerStatefulWidget {
++  const SosScreen({super.key});
++  @override
++  ConsumerState<SosScreen> createState() => _SosScreenState();
++}
++
++class _SosScreenState extends ConsumerState<SosScreen> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
++  /// SharedPreferences key: the start time of the session whose content (Bible / video) was already opened,
++  /// so rebuilding or reopening this screen never opens it a second time.
++  static const _kOpenedFor = 'sos_content_opened_for';
++
++  _Phase _phase = _Phase.resolving;
++  bool _resolving = false;
++  bool _checkingEnd = false;
++
++  /// The "Ready to refocus?" question closes itself after this long. It never starts SOS.
++  late final AnimationController _ask = AnimationController(vsync: this, duration: const Duration(seconds: 7));
++
++  _Protection? _prot;
++  String? _error;
++  String _contentNote = '';
++  DateTime? _lastEnd;
++  int _plannedMinutes = SosSession.minutes;
++  bool _completed = false;
++  bool _websitesOn = false;
++  bool _ownSession = true; // false = a normal Focus session was already running
++
++  @override
++  void initState() {
++    super.initState();
++    WidgetsBinding.instance.addObserver(this);
++    SosSession.instance.launches.addListener(_resolve);
++    SessionTicker.instance.addListener(_onTick);
++    _ask.addStatusListener((s) {
++      if (s == AnimationStatus.completed && _phase == _Phase.asking) _leave(); // timed out: nothing started
++    });
++    WidgetsBinding.instance.addPostFrameCallback((_) => _resolve());
++  }
++
++  @override
++  void dispose() {
++    WidgetsBinding.instance.removeObserver(this);
++    SosSession.instance.launches.removeListener(_resolve);
++    SessionTicker.instance.removeListener(_onTick);
++    _ask.dispose();
++    super.dispose();
++  }
++
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (state == AppLifecycleState.resumed) {
++      // The countdown is computed from the session's end time, so it is already right; this just re-reads it.
++      SessionManager.instance.reconcile();
++      SessionTicker.instance.refresh();
++    }
++  }
++
++  void _leave() {
++    if (!mounted) return;
++    if (context.canPop()) {
++      context.pop();
++    } else {
++      context.go('/home');
++    }
++  }
++
++  // ───────────────────────── decide what to show ─────────────────────────
++
++  Future<void> _resolve() async {
++    if (_resolving) return; // several triggers at once (first frame + route event) are handled once
++    _resolving = true;
++    try {
++      final pending = await SosService.consumePending(); // true once per confirmed YES
++      final info = await SessionManager.instance.info();
++      if (!mounted) return;
++      if (pending) {
++        await _begin(); // idempotent: never a second session
++        return;
++      }
++      if (_phase == _Phase.resolving) {
++        if (info.active) {
++          await _enterActive(info, openContent: false);
++        } else {
++          _showAsk();
++        }
++      }
++    } finally {
++      _resolving = false;
++    }
++  }
++
++  void _showAsk() {
++    setState(() => _phase = _Phase.asking);
++    _ask.forward(from: 0);
++  }
++
++  /// Runs only after an explicit YES.
++  Future<void> _begin() async {
++    if (_phase == _Phase.starting) return; // duplicate tap
++    _ask.stop();
++    setState(() {
++      _phase = _Phase.starting;
++      _error = null;
++    });
++    final r = await SosSession.instance.beginConfirmed();
++    if (!mounted) return;
++    if (!r.ok) {
++      setState(() {
++        _phase = _Phase.failed;
++        _error = r.message ?? 'The session could not be started.';
++      });
++      return;
++    }
++    final info = await SessionManager.instance.info();
++    if (!mounted) return;
++    _ownSession = info.title == SosSession.sessionTitle;
++    await _enterActive(info, openContent: r.outcome == SosOutcome.started);
++  }
++
++  Future<void> _enterActive(SessionInfo info, {required bool openContent}) async {
++    _ownSession = info.title == SosSession.sessionTitle;
++    // Make sure the website filter is enforcing too (the same check the app makes whenever it opens).
++    try {
++      await ref.read(restrictedSitesProvider.notifier).guard().timeout(const Duration(seconds: 4));
++    } catch (_) {}
++    final prot = await _readProtection(info.blocking);
++    if (!mounted) return;
++    setState(() {
++      _phase = _Phase.active;
++      _lastEnd = info.endAt;
++      _plannedMinutes = info.plannedMinutes > 0 ? info.plannedMinutes : SosSession.minutes;
++      _prot = prot;
++      _websitesOn = prot.webRunning;
++    });
++    SessionTicker.instance.refresh();
++    if (openContent) _openRescueContent(info);
++  }
++
++  Future<_Protection> _readProtection(bool appsBlocking) async {
++    var chosen = false;
++    try {
++      final apps = await RestrictionStore.instance.loadApps();
++      chosen = apps.isNotEmpty || await RestrictionStore.instance.getAllowOnly();
++    } catch (_) {}
++    var running = false;
++    var wanted = false;
++    try {
++      final w = await WebsiteProtectionService.instance.status();
++      running = w.running;
++      wanted = w.wanted;
++    } catch (_) {}
++    return _Protection(appsBlocking: appsBlocking, appsChosen: chosen, webRunning: running, webWanted: wanted);
++  }
++
++  // ───────────────────────── rescue content ─────────────────────────
++
++  /// Bible first. If it cannot be reached, a video stored on the phone. If neither, the offline
++  /// prayer and steps already on this screen. Never waits long and never blocks the countdown.
++  Future<void> _openRescueContent(SessionInfo info) async {
++    final started = info.startedAt?.millisecondsSinceEpoch ?? 0;
++    if (started == 0) return;
++    final prefs = await SharedPreferences.getInstance();
++    if (prefs.getInt(_kOpenedFor) == started) return; // already opened for this session
++    await prefs.setInt(_kOpenedFor, started);
++    if (!mounted) return;
++    setState(() => _contentNote = 'Finding something to open…');
++    final bible = await _bibleReachable();
++    final video = bible ? false : await _videoAvailable();
++    if (!mounted) return;
++    final choice = chooseRescueContent(bibleReachable: bible, videoAvailable: video);
++    setState(() {
++      _contentNote = choice == RescueContent.offline
++          ? 'The Bible could not be reached and no video is saved on this phone, so here is a prayer and some steps to begin with.'
++          : '';
++    });
++    // Only open it if the person is still looking at this screen (they may have gone elsewhere).
++    if (ModalRoute.of(context)?.isCurrent != true) return;
++    switch (choice) {
++      case RescueContent.bible:
++        context.push('/bible');
++      case RescueContent.video:
++        context.push('/video-player/random'); // plays from the phone: no internet needed
++      case RescueContent.offline:
++        break;
++    }
++  }
++
++  Future<bool> _bibleReachable() async {
++    try {
++      await BibleRepository().getTranslations().timeout(const Duration(seconds: 3));
++      return true;
++    } catch (_) {
++      return false;
++    }
++  }
++
++  Future<bool> _videoAvailable() async {
++    try {
++      final store = ref.read(videoLibraryStoreProvider);
++      final state = await store.load().timeout(const Duration(seconds: 4));
++      return state.folder.connected && store.eligibleVideos.isNotEmpty;
++    } catch (_) {
++      return false;
++    }
++  }
++
++  // ───────────────────────── session end ─────────────────────────
++
++  void _onTick() {
++    if (!mounted) return;
++    final snap = SessionTicker.instance.value;
++    if (snap.active && snap.info.endAt != null) _lastEnd = snap.info.endAt;
++    if (_phase == _Phase.active && !snap.active) _confirmEnded();
++  }
++
++  /// The ticker said "no session". Ask the phone itself before declaring it over (the first reading after
++  /// starting can be stale).
++  Future<void> _confirmEnded() async {
++    if (_checkingEnd) return;
++    _checkingEnd = true;
++    try {
++      final info = await SessionManager.instance.info();
++      if (!mounted || info.active || _phase != _Phase.active) return;
++      final end = _lastEnd;
++      var web = _websitesOn;
++      try {
++        web = (await WebsiteProtectionService.instance.status()).running;
++      } catch (_) {}
++      if (!mounted) return;
++      setState(() {
++        _completed = end != null && sosRanToCompletion(end, DateTime.now());
++        _websitesOn = web;
++        _phase = _Phase.ended;
++      });
++    } finally {
++      _checkingEnd = false;
++    }
++  }
++
++  Future<void> _endEarly() async {
++    final yes = await showDialog<bool>(
++      context: context,
++      builder: (c) => AlertDialog(
++        title: const Text('End your session early?'),
++        content: const Text('The countdown will stop, and the app blocking from this session will stop with it.'),
++        actions: [
++          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Keep going')),
++          TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('End session')),
++        ],
++      ),
++    );
++    if (yes != true) return;
++    await SessionManager.instance.end(early: true);
++    await SessionTicker.instance.refresh();
++    await _confirmEnded();
++  }
++
++  Future<void> _resumeFrozen() async {
++    await SessionManager.instance.resume();
++    await SessionTicker.instance.refresh();
++    final info = await SessionManager.instance.info();
++    if (mounted) await _enterActive(info, openContent: false);
++  }
++
++  // ───────────────────────── UI ─────────────────────────
++
++  ButtonStyle get _gold => FilledButton.styleFrom(
++        backgroundColor: AppTheme.gold,
++        foregroundColor: AppTheme.inkNavy,
++        minimumSize: const Size(double.infinity, 54),
++        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
++        textStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
++      );
++
++  ButtonStyle get _soft => OutlinedButton.styleFrom(
++        foregroundColor: AppTheme.goldAccent,
++        side: BorderSide(color: AppTheme.gold.withValues(alpha: 0.6)),
++        minimumSize: const Size(double.infinity, 50),
++        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
++        textStyle: const TextStyle(fontWeight: FontWeight.w700),
++      );
++
++  TextStyle get _heading => TextStyle(fontFamily: 'Lora', fontSize: 26, fontWeight: FontWeight.bold, color: AppTheme.textPrimary);
++
++  @override
++  Widget build(BuildContext context) {
++    return PopScope(
++      canPop: false, // system Back leaves the screen but never ends the session
++      onPopInvokedWithResult: (didPop, _) {
++        if (!didPop) _leave();
++      },
++      child: Scaffold(
++        backgroundColor: AppTheme.navy,
++        body: SafeArea(
++          child: switch (_phase) {
++            _Phase.resolving || _Phase.starting => _busy(),
++            _Phase.asking => _askView(),
++            _Phase.active => _activeView(),
++            _Phase.ended => _endedView(),
++            _Phase.failed => _failedView(),
++          },
++        ),
++      ),
++    );
++  }
++
++  Widget _busy() => Center(
++        child: Column(mainAxisSize: MainAxisSize.min, children: [
++          const CircularProgressIndicator(color: AppTheme.gold),
++          const SizedBox(height: 16),
++          Text(_phase == _Phase.starting ? 'Starting your session…' : 'One moment…',
++              style: TextStyle(color: AppTheme.textSecondary)),
++        ]),
++      );
++
++  /// The same question as the floating panel: nothing starts unless the person taps YES.
++  Widget _askView() => Center(
++        child: SingleChildScrollView(
++          padding: const EdgeInsets.all(28),
++          child: Column(mainAxisSize: MainAxisSize.min, children: [
++            Icon(Icons.favorite_rounded, size: 44, color: AppTheme.goldAccent),
++            const SizedBox(height: 16),
++            Text('Ready to refocus?', textAlign: TextAlign.center, style: _heading),
++            const SizedBox(height: 10),
++            Text('Start your five-minute session and reconnect with God.',
++                textAlign: TextAlign.center, style: TextStyle(fontSize: 15, color: AppTheme.textSecondary)),
++            const SizedBox(height: 28),
++            FilledButton(style: _gold, onPressed: _begin, child: const Text('YES, START SOS')),
++            const SizedBox(height: 6),
++            TextButton(
++              onPressed: _leave,
++              child: Text('Cancel — keep doing what I’m doing',
++                  style: TextStyle(color: AppTheme.goldAccent, fontWeight: FontWeight.w700)),
++            ),
++            const SizedBox(height: 14),
++            AnimatedBuilder(
++              animation: _ask,
++              builder: (_, __) => ClipRRect(
++                borderRadius: BorderRadius.circular(4),
++                child: LinearProgressIndicator(
++                  value: 1 - _ask.value,
++                  minHeight: 4,
++                  color: AppTheme.gold,
++                  backgroundColor: AppTheme.navyOutline,
++                ),
++              ),
++            ),
++            const SizedBox(height: 8),
++            Text('This closes by itself. Nothing starts unless you tap YES.',
++                textAlign: TextAlign.center, style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted)),
++          ]),
++        ),
++      );
++
++  Duration _fallbackLeft() {
++    final end = _lastEnd;
++    if (end == null) return Duration.zero;
++    final d = end.difference(DateTime.now());
++    return d.isNegative ? Duration.zero : d;
++  }
++
++  Widget _activeView() {
++    return ValueListenableBuilder<SessionSnapshot>(
++      valueListenable: SessionTicker.instance,
++      builder: (context, snap, _) {
++        final totalSec = math.max(1, _plannedMinutes * 60);
++        // Until the ticker has read the session, use the end time we already know.
++        final left = snap.active ? snap.left : _fallbackLeft();
++        final progress = snap.active ? snap.progress : (1 - left.inSeconds / totalSec).clamp(0.0, 1.0).toDouble();
++        return ListView(padding: const EdgeInsets.fromLTRB(20, 8, 20, 32), children: [
++          Row(children: [
++            Expanded(
++              child: Text(_ownSession ? 'Five minutes with God' : 'Your focus session', style: _heading.copyWith(fontSize: 22)),
++            ),
++            IconButton(
++              tooltip: 'Close this screen (your session keeps running)',
++              onPressed: _leave,
++              icon: Icon(Icons.close_rounded, color: AppTheme.textSecondary),
++            ),
++          ]),
++          const SizedBox(height: 10),
++          Center(
++            child: ProgressRing(
++              progress: progress,
++              size: 230,
++              strokeWidth: 10,
++              color: AppTheme.gold,
++              child: Column(mainAxisSize: MainAxisSize.min, children: [
++                Text(
++                  formatSessionLeft(left),
++                  style: TextStyle(
++                    fontSize: 52,
++                    fontWeight: FontWeight.w800,
++                    color: AppTheme.textPrimary,
++                    fontFeatures: const [FontFeature.tabularFigures()],
++                  ),
++                ),
++                Text(snap.frozen ? 'paused' : 'left', style: TextStyle(color: AppTheme.textMuted)),
++              ]),
++            ),
++          ),
++          const SizedBox(height: 18),
++          if (snap.frozen) ...[
++            _card(
++              icon: Icons.pause_circle_outline,
++              color: AppTheme.accentPink,
++              text: 'This session is paused, so nothing is being blocked right now.',
++              action: TextButton(onPressed: _resumeFrozen, child: const Text('Resume')),
++            ),
++            const SizedBox(height: 10),
++          ],
++          _protectionCard(snap.frozen),
++          if (_contentNote.isNotEmpty) ...[
++            const SizedBox(height: 10),
++            Text(_contentNote, style: TextStyle(fontSize: 13, color: AppTheme.textSecondary)),
++          ],
++          const SizedBox(height: 16),
++          _actions(),
++          const SizedBox(height: 18),
++          _prayerCard(),
++          const SizedBox(height: 10),
++          Center(
++            child: TextButton(
++              onPressed: _endEarly,
++              child: Text('End session early', style: TextStyle(color: AppTheme.textMuted, fontWeight: FontWeight.w600)),
++            ),
++          ),
++        ]);
++      },
++    );
++  }
++
++  Widget _card({required IconData icon, required Color color, required String text, Widget? action}) => Container(
++        padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
++        decoration: BoxDecoration(
++          color: AppTheme.navySurface,
++          borderRadius: BorderRadius.circular(16),
++          border: Border.all(color: AppTheme.navyOutline),
++        ),
++        child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
++          Icon(icon, color: color, size: 22),
++          const SizedBox(width: 10),
++          Expanded(child: Text(text, style: TextStyle(fontSize: 13, color: AppTheme.textPrimary))),
++          if (action != null) action,
++        ]),
++      );
++
++  /// Says exactly what is and is not protected.
++  Widget _protectionCard(bool frozen) {
++    final p = _prot;
++    if (p == null) return const SizedBox.shrink();
++    final apps = frozen
++        ? ('Apps are not being blocked while the session is paused.', Icons.shield_outlined, AppTheme.textMuted, null as String?)
++        : p.appsBlocking
++            ? ('Your chosen apps are blocked until the timer ends.', Icons.verified_user_rounded, AppTheme.emerald, null)
++            : !p.appsChosen
++                ? ('No apps are being blocked: you have not chosen any yet.', Icons.shield_outlined, AppTheme.textMuted, '/focus/apps')
++                : ('Timer only: Android is not blocking apps right now. Turn on Godfident Focus in Permissions.',
++                    Icons.warning_amber_rounded, AppTheme.danger, '/focus/permissions');
++    final web = p.webRunning
++        ? ('Website protection is on.', Icons.language_rounded, AppTheme.emerald, null as String?)
++        : p.webWanted
++            ? ('Website protection is switched on but could not start. Open Safe Browsing.', Icons.warning_amber_rounded, AppTheme.danger, '/focus/websites')
++            : ('Website protection is off (no protected sites are set up).', Icons.language_rounded, AppTheme.textMuted, '/focus/websites');
++    Widget row((String, IconData, Color, String?) r) => Padding(
++          padding: const EdgeInsets.symmetric(vertical: 4),
++          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
++            Icon(r.$2, color: r.$3, size: 20),
++            const SizedBox(width: 10),
++            Expanded(child: Text(r.$1, style: TextStyle(fontSize: 13, color: AppTheme.textPrimary))),
++            if (r.$4 != null)
++              GestureDetector(
++                onTap: () => context.push(r.$4!),
++                child: Text('Fix', style: TextStyle(color: AppTheme.goldAccent, fontWeight: FontWeight.w700, fontSize: 13)),
++              ),
++          ]),
++        );
++    return Container(
++      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
++      decoration: BoxDecoration(
++        color: AppTheme.navySurface,
++        borderRadius: BorderRadius.circular(16),
++        border: Border.all(color: AppTheme.navyOutline),
++      ),
++      child: Column(children: [row(apps), row(web)]),
++    );
++  }
++
++  Widget _actions() => Column(children: [
++        FilledButton.icon(
++          style: _gold,
++          onPressed: () => context.push('/bible'),
++          icon: const Icon(Icons.menu_book_rounded),
++          label: const Text('Open the Bible'),
++        ),
++        const SizedBox(height: 10),
++        OutlinedButton.icon(
++          style: _soft,
++          onPressed: () => context.push('/video-player/random'),
++          icon: const Icon(Icons.play_circle_outline_rounded),
++          label: const Text('Play a video from my phone'),
++        ),
++        const SizedBox(height: 10),
++        OutlinedButton.icon(
++          style: _soft,
++          onPressed: () => context.push('/rules'),
++          icon: const Icon(Icons.rule_rounded),
++          label: const Text('My Universal Rules'),
++        ),
++        const SizedBox(height: 10),
++        OutlinedButton.icon(
++          style: _soft,
++          onPressed: () => context.push('/videos?tab=online'),
++          icon: const Icon(Icons.public_rounded),
++          label: const Text('Online videos (needs internet)'),
++        ),
++      ]);
++
++  /// Works with no internet and no server: this text is written into the app.
++  Widget _prayerCard() => Container(
++        padding: const EdgeInsets.all(16),
++        decoration: BoxDecoration(
++          color: AppTheme.navySurface,
++          borderRadius: BorderRadius.circular(18),
++          border: Border.all(color: AppTheme.gold.withValues(alpha: 0.5)),
++        ),
++        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++          Text('A prayer to begin', style: TextStyle(fontFamily: 'Lora', fontSize: 17, fontWeight: FontWeight.bold, color: AppTheme.textPrimary)),
++          const SizedBox(height: 8),
++          Text(
++            'Lord, I am here. I am weak, and You are strong. Help me turn away from this and turn toward You. '
++            'Hold me steady for these five minutes. Amen.',
++            style: TextStyle(fontSize: 14.5, height: 1.45, fontStyle: FontStyle.italic, color: AppTheme.textPrimary),
++          ),
++          const SizedBox(height: 14),
++          Text('Right now', style: TextStyle(fontWeight: FontWeight.w700, color: AppTheme.goldAccent)),
++          const SizedBox(height: 6),
++          for (final s in const [
++            'Put your phone down, or set it face-down, and take three slow breaths.',
++            'Move: stand up, drink some water, step into another room or outside.',
++            'Say the prayer out loud, then tell God in your own words what is happening.',
++            'If you can, tell someone you trust that you need support today. Godfident will not contact anyone for you.',
++          ])
++            Padding(
++              padding: const EdgeInsets.only(bottom: 6),
++              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
++                Text('•  ', style: TextStyle(color: AppTheme.goldAccent, fontWeight: FontWeight.w800)),
++                Expanded(child: Text(s, style: TextStyle(fontSize: 13.5, height: 1.4, color: AppTheme.textSecondary))),
++              ]),
++            ),
++        ]),
++      );
++
++  Widget _endedView() {
++    final msg = sosEndedMessage(
++      completed: _completed,
++      appsWereBlocked: _prot?.appsBlocking ?? false,
++      websitesStillOn: _websitesOn,
++    );
++    return Center(
++      child: SingleChildScrollView(
++        padding: const EdgeInsets.all(28),
++        child: Column(mainAxisSize: MainAxisSize.min, children: [
++          Icon(_completed ? Icons.check_circle_rounded : Icons.info_outline_rounded,
++              size: 56, color: _completed ? AppTheme.emerald : AppTheme.goldAccent),
++          const SizedBox(height: 16),
++          Text(_completed ? 'Well done' : 'Session ended', style: _heading),
++          const SizedBox(height: 10),
++          Text(msg, textAlign: TextAlign.center, style: TextStyle(fontSize: 14.5, height: 1.45, color: AppTheme.textSecondary)),
++          const SizedBox(height: 26),
++          FilledButton(style: _gold, onPressed: () => context.go('/home'), child: const Text('Done')),
++          const SizedBox(height: 10),
++          OutlinedButton(style: _soft, onPressed: () => context.go('/bible'), child: const Text('Keep reading the Bible')),
++        ]),
++      ),
++    );
++  }
++
++  Widget _failedView() => Center(
++        child: SingleChildScrollView(
++          padding: const EdgeInsets.all(28),
++          child: Column(mainAxisSize: MainAxisSize.min, children: [
++            Icon(Icons.error_outline_rounded, size: 48, color: AppTheme.danger),
++            const SizedBox(height: 14),
++            Text('The session did not start', style: _heading.copyWith(fontSize: 22)),
++            const SizedBox(height: 8),
++            Text(_error ?? 'Something went wrong.', textAlign: TextAlign.center, style: TextStyle(color: AppTheme.textSecondary)),
++            const SizedBox(height: 22),
++            FilledButton(style: _gold, onPressed: _begin, child: const Text('Try again')),
++            const SizedBox(height: 10),
++            OutlinedButton(style: _soft, onPressed: () => context.push('/bible'), child: const Text('Open the Bible anyway')),
++            const SizedBox(height: 4),
++            TextButton(onPressed: _leave, child: const Text('Not now')),
++            const SizedBox(height: 14),
++            _prayerCard(),
++          ]),
++        ),
++      );
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/screens/sos/sos_settings_screen.dart godfident/lib/screens/sos/sos_settings_screen.dart
+--- godfident_orig/lib/screens/sos/sos_settings_screen.dart	1970-01-01 03:00:00.000000000 +0300
++++ godfident/lib/screens/sos/sos_settings_screen.dart	2026-10-29 10:21:34.533581717 +0300
+@@ -0,0 +1,258 @@
++import 'package:flutter/material.dart';
++import 'package:go_router/go_router.dart';
++import 'package:permission_handler/permission_handler.dart';
++
++import '../../core/theme.dart';
++import '../../services/sos_service.dart';
++
++/// Settings for the SOS button and the SOS notification (Profile > SOS & Get Help).
++///
++/// Nothing here asks for a permission by itself: every prompt follows a tap by the person, and after a
++/// "no" the screen only shows the state and a button, it does not ask again on its own.
++class SosSettingsScreen extends StatefulWidget {
++  const SosSettingsScreen({super.key});
++  @override
++  State<SosSettingsScreen> createState() => _SosSettingsScreenState();
++}
++
++class _SosSettingsScreenState extends State<SosSettingsScreen> with WidgetsBindingObserver {
++  SosStatus _s = SosStatus.unsupported;
++  bool _loaded = false;
++
++  @override
++  void initState() {
++    super.initState();
++    WidgetsBinding.instance.addObserver(this);
++    _load();
++  }
++
++  @override
++  void dispose() {
++    WidgetsBinding.instance.removeObserver(this);
++    super.dispose();
++  }
++
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    // Back from Android's settings: let the phone start the button if it is now allowed, then re-read.
++    if (state == AppLifecycleState.resumed) {
++      SosService.refresh().then((_) => _load());
++    }
++  }
++
++  Future<void> _load() async {
++    final s = await SosService.status();
++    if (mounted) setState(() {
++      _s = s;
++      _loaded = true;
++    });
++  }
++
++  void _say(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
++
++  // ───────────── floating button ─────────────
++
++  Future<void> _toggleButton(bool on) async {
++    if (!on) {
++      await SosService.setButtonEnabled(false);
++      return _load();
++    }
++    if (!_s.overlayGranted) {
++      final go = await showDialog<bool>(
++        context: context,
++        builder: (c) => AlertDialog(
++          title: const Text('Show a small SOS button over other apps?'),
++          content: const Text(
++            'Android needs your permission before Godfident can draw one small button on top of other apps.\n\n'
++            'Godfident uses it only for that button and its “Ready to refocus?” question. It cannot read your screen, '
++            'and nothing about what you do is stored or sent.\n\n'
++            'On the next screen, switch on “Allow display over other apps” for Godfident, then come back.',
++          ),
++          actions: [
++            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Not now')),
++            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Open Android settings')),
++          ],
++        ),
++      );
++      if (go != true) return; // declined: the switch stays off and nothing is asked again
++    }
++    final r = await SosService.setButtonEnabled(true);
++    if (r == 'needs_permission') await SosService.requestOverlayPermission();
++    await _load();
++  }
++
++  // ───────────── notification ─────────────
++
++  Future<void> _toggleNotification(bool on) async {
++    if (on && !await Permission.notification.isGranted) {
++      final st = await Permission.notification.request();
++      if (!st.isGranted && mounted) {
++        _say('Android is not letting Godfident show notifications. You can allow them in Android settings.');
++      }
++    }
++    await SosService.setNotificationEnabled(on);
++    await _load();
++  }
++
++  // ───────────── text ─────────────
++
++  String _buttonSub() {
++    if (!_s.buttonEnabled) return 'Off';
++    if (!_s.overlayGranted) return 'Waiting for Android’s permission (see below)';
++    if (_s.lastError == SosErrors.overlayFailed) return 'Android would not show the button. Turn it off and on again.';
++    if (_s.hidden) {
++      final t = TimeOfDay.fromDateTime(_s.hiddenUntil!);
++      return 'Hidden until ${t.format(context)}';
++    }
++    if (_s.buttonRunning) return 'On — shown over other apps';
++    return 'On, but not showing right now. Opening Godfident again restores it.';
++  }
++
++  String _notifSub() {
++    if (!_s.notificationEnabled) return 'Off';
++    if (!_s.notificationsAllowed) return 'Android is blocking Godfident’s notifications';
++    if (_s.channelBlocked) return 'This notification type is switched off in Android settings';
++    return 'On — “Godfident — Your focus companion” with an SOS / Get Help button';
++  }
++
++  Widget _card(List<Widget> children) => Container(
++        margin: const EdgeInsets.only(bottom: 14),
++        decoration: BoxDecoration(
++          color: AppTheme.navySurface,
++          borderRadius: BorderRadius.circular(18),
++          border: Border.all(color: AppTheme.navyOutline),
++        ),
++        child: Column(children: children),
++      );
++
++  @override
++  Widget build(BuildContext context) {
++    final disabledActions = !_s.buttonEnabled || !_s.overlayGranted;
++    return Scaffold(
++      backgroundColor: AppTheme.navy,
++      appBar: AppBar(
++        title: const Text('SOS & Get Help'),
++        backgroundColor: AppTheme.navy,
++        foregroundColor: AppTheme.inkNavy,
++        elevation: 0,
++      ),
++      body: !_loaded
++          ? const Center(child: CircularProgressIndicator(color: AppTheme.gold))
++          : ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 40), children: [
++              Padding(
++                padding: const EdgeInsets.only(bottom: 14),
++                child: Text(
++                  'When you need to stop and turn back to God, tap the SOS button, confirm, and Godfident starts a five-minute '
++                  'session with the app and website blocking you already set up. Nothing starts until you confirm.',
++                  style: TextStyle(color: AppTheme.textSecondary, height: 1.4),
++                ),
++              ),
++              _card([
++                SwitchListTile(
++                  value: _s.buttonEnabled,
++                  onChanged: _toggleButton,
++                  title: Text('Floating SOS button', style: TextStyle(fontWeight: FontWeight.w700, color: AppTheme.textPrimary)),
++                  subtitle: Text(_buttonSub(), style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
++                ),
++                const Divider(height: 1),
++                ListTile(
++                  leading: Icon(_s.overlayGranted ? Icons.check_circle : Icons.radio_button_unchecked,
++                      color: _s.overlayGranted ? AppTheme.emerald : AppTheme.textMuted),
++                  title: const Text('Display over other apps'),
++                  subtitle: Text(_s.overlayGranted ? 'Allowed by Android' : 'Not allowed yet. Android keeps this setting.',
++                      style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
++                  trailing: _s.overlayGranted
++                      ? null
++                      : TextButton(onPressed: SosService.requestOverlayPermission, child: const Text('Open settings')),
++                ),
++                const Divider(height: 1),
++                ListTile(
++                  leading: const Icon(Icons.vertical_align_center_rounded),
++                  title: const Text('Move or hide the button'),
++                  subtitle: Text('Drag the button to move it; it settles on the nearest edge.',
++                      style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
++                ),
++                Padding(
++                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
++                  child: Wrap(spacing: 8, runSpacing: 4, children: [
++                    OutlinedButton(
++                      onPressed: disabledActions
++                          ? null
++                          : () async {
++                              await SosService.resetPosition();
++                              _say('The button is back at the edge of the screen.');
++                              _load();
++                            },
++                      child: const Text('Reset position'),
++                    ),
++                    OutlinedButton(
++                      onPressed: disabledActions
++                          ? null
++                          : () async {
++                              await SosService.hideFor(const Duration(hours: 1));
++                              _say('Hidden for 1 hour. It comes back by itself.');
++                              _load();
++                            },
++                      child: const Text('Hide for 1 hour'),
++                    ),
++                    if (_s.hidden)
++                      OutlinedButton(
++                        onPressed: () async {
++                          await SosService.showNow();
++                          _load();
++                        },
++                        child: const Text('Show now'),
++                      ),
++                  ]),
++                ),
++              ]),
++              _card([
++                SwitchListTile(
++                  value: _s.notificationEnabled,
++                  onChanged: _toggleNotification,
++                  title: Text('SOS notification (backup)', style: TextStyle(fontWeight: FontWeight.w700, color: AppTheme.textPrimary)),
++                  subtitle: Text(_notifSub(), style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
++                ),
++                if (_s.notificationBlocked) ...[
++                  const Divider(height: 1),
++                  ListTile(
++                    leading: Icon(Icons.warning_amber_rounded, color: AppTheme.danger),
++                    title: const Text('Notifications are blocked'),
++                    subtitle: Text('Allow them in Android settings so this notification can appear.',
++                        style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
++                    trailing: TextButton(onPressed: SosService.openNotificationSettings, child: const Text('Open settings')),
++                  ),
++                ],
++              ]),
++              _card([
++                ListTile(
++                  leading: Icon(Icons.favorite_rounded, color: AppTheme.goldAccent),
++                  title: const Text('Open SOS now'),
++                  subtitle: Text('Works without the button or the notification.',
++                      style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
++                  trailing: const Icon(Icons.chevron_right),
++                  onTap: () => context.push('/sos'),
++                ),
++              ]),
++              Padding(
++                padding: const EdgeInsets.symmetric(horizontal: 4),
++                child: Text(
++                  'Good to know\n'
++                  '• SOS cannot close other apps. It starts a five-minute session and uses the app and website blocking you have already set up; the SOS screen always says what is really blocked.\n'
++                  '• Android may hide the button on some system screens (such as the lock screen), and some phones stop background apps to save battery. If the button disappears, allow Godfident to run in the background in Permissions.\n'
++                  '• The notification is a backup. Android lets you swipe it away or switch it off.\n'
++                  '• SOS sends nothing to anyone: no location, no screen content, no message to your contacts.',
++                  style: TextStyle(fontSize: 12.5, height: 1.5, color: AppTheme.textSecondary),
++                ),
++              ),
++            ]),
++    );
++  }
++}
++
++/// Error codes written by the native side (see SosService.kt).
++class SosErrors {
++  static const overlayPermission = 'overlay_permission';
++  static const overlayFailed = 'overlay_failed';
++  static const foregroundFailed = 'foreground_start_failed';
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/services/focus_blocking_service.dart godfident/lib/services/focus_blocking_service.dart
+--- godfident_orig/lib/services/focus_blocking_service.dart	2026-10-28 14:14:56.000000000 +0300
++++ godfident/lib/services/focus_blocking_service.dart	2026-10-29 01:30:20.292945462 +0300
+@@ -222,6 +222,18 @@
+     } on PlatformException {/* ignore */}
+   }
+ 
++  /// Why protection may have stopped: the last crash and the exit reasons Android recorded for Godfident
++  /// (see ServiceHealth.kt). Empty map when unavailable. Nothing here leaves the phone.
++  Future<Map<String, dynamic>> serviceHealth() async {
++    if (!_supported) return const {};
++    try {
++      final r = await _channel.invokeMethod<Map<Object?, Object?>>('serviceHealth');
++      return r?.map((k, v) => MapEntry(k.toString(), v)) ?? const {};
++    } on PlatformException {
++      return const {};
++    }
++  }
++
+   Future<int> sdkInt() async {
+     if (!_supported) return 0;
+     try {
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/services/focus_session_manager.dart godfident/lib/services/focus_session_manager.dart
+--- godfident_orig/lib/services/focus_session_manager.dart	2026-10-28 14:14:56.000000000 +0300
++++ godfident/lib/services/focus_session_manager.dart	2026-10-29 01:30:20.292299121 +0300
+@@ -200,6 +200,11 @@
+     bool allowOnlyOverride = false,
+     bool block = true,
+     String title = '',
++    // [music] false = no calm music starts by itself; [serverRecords] false = no Focus / Prayer session is
++    // created on the server. Both default to the old behaviour. The SOS rescue session turns both off
++    // (discretion and privacy: nothing about an SOS is sent anywhere).
++    bool music = true,
++    bool serverRecords = true,
+   }) async {
+     if ((await info()).active) {
+       return const SessionStart(false, message: 'A session is already running.');
+@@ -248,21 +253,23 @@
+     await _card(endAt: endAt);
+ 
+     // Server records, best effort (the session itself never depends on them).
+-    try {
+-      final s = await FocusRepository().startSession(purpose: purpose);
+-      await p.setInt(_kFocusId, s.id);
+-    } catch (_) {}
+-    if (purpose == 'prayer' || purpose == 'both') {
++    if (serverRecords) {
+       try {
+-        final ps = await PrayerRepository().createSession(
+-          title: title.isEmpty ? 'Prayer focus' : title,
+-          plannedMinutes: minutes,
+-        );
+-        await p.setInt(_kPrayerId, ps.id);
++        final s = await FocusRepository().startSession(purpose: purpose);
++        await p.setInt(_kFocusId, s.id);
+       } catch (_) {}
++      if (purpose == 'prayer' || purpose == 'both') {
++        try {
++          final ps = await PrayerRepository().createSession(
++            title: title.isEmpty ? 'Prayer focus' : title,
++            plannedMinutes: minutes,
++          );
++          await p.setInt(_kPrayerId, ps.id);
++        } catch (_) {}
++      }
+     }
+     // Calm music for the session (last song played, else the ringtone, else a bundled track).
+-    MusicController.instance.startForSession();
++    if (music) MusicController.instance.startForSession();
+     _changed();
+     return SessionStart(true, blocking: blocking);
+   }
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/services/online_video/online_video_remote.dart godfident/lib/services/online_video/online_video_remote.dart
+--- godfident_orig/lib/services/online_video/online_video_remote.dart	2026-10-28 14:14:56.000000000 +0300
++++ godfident/lib/services/online_video/online_video_remote.dart	2026-10-29 01:30:55.870026435 +0300
+@@ -81,6 +81,14 @@
+         throw CloudException(CloudProblem.offline, 'offline');
+       }
+       if (code == 401) throw CloudException(CloudProblem.signIn, 'sign in', status: code);
++      // A 404 whose body is NOT the API's own JSON ({"detail": "Not found."}) means the address itself is not
++      // served: this Godfident server does not have the Online videos routes (not deployed / not registered).
++      // That is a SERVER problem, not the server refusing the link. It must not be treated as "rejected":
++      // a rejected share is forgotten for good, whereas a server problem keeps the shared link on the phone
++      // and tries again, so nothing is lost while the server is being fixed.
++      if (code == 404 && e.response?.data is! Map) {
++        throw CloudException(CloudProblem.server, 'online videos not available on the server', status: code);
++      }
+       if (code >= 500) throw CloudException(CloudProblem.server, 'server error', status: code);
+       throw CloudException(CloudProblem.rejected, _detail(e.response?.data), status: code);
+     }
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/services/permissions_service.dart godfident/lib/services/permissions_service.dart
+--- godfident_orig/lib/services/permissions_service.dart	2026-10-28 14:14:56.000000000 +0300
++++ godfident/lib/services/permissions_service.dart	2026-10-29 01:30:20.293434698 +0300
+@@ -1,6 +1,7 @@
+ import 'package:permission_handler/permission_handler.dart';
+ import 'focus_blocking_service.dart';
+ import 'native_session.dart';
++import 'sos_service.dart';
+ import 'website_protection_service.dart';
+ 
+ /// One thing Android needs the user to allow, with a plain-language reason.
+@@ -89,6 +90,14 @@
+         required: false,
+       ),
+       PermissionItem(
++        id: 'overlay',
++        title: 'Display over other apps',
++        why: 'Lets Godfident show its small SOS button, and the "Ready to refocus?" question, on top of other apps. It is used for nothing else: it cannot read your screen.',
++        feature: 'SOS button',
++        granted: (await SosService.status()).overlayGranted,
++        required: false,
++      ),
++      PermissionItem(
+         id: 'audio',
+         title: 'Music on this phone',
+         why: 'Lets Godfident list and play the songs stored on your phone.',
+@@ -138,6 +147,9 @@
+           return 'Your phone has no separate auto-start page. In this list choose All apps \u2192 Godfident \u2192 Don\u2019t optimise (or Unrestricted).';
+         }
+         return 'Find Godfident in the list and switch it ON.';
++      case 'overlay':
++        await SosService.requestOverlayPermission();
++        break;
+       case 'audio':
+         final p = await _audioPermission();
+         final s = await p.request();
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/services/sos_service.dart godfident/lib/services/sos_service.dart
+--- godfident_orig/lib/services/sos_service.dart	1970-01-01 03:00:00.000000000 +0300
++++ godfident/lib/services/sos_service.dart	2026-10-29 01:29:50.886222616 +0300
+@@ -0,0 +1,157 @@
++import 'dart:io' show Platform;
++import 'package:flutter/foundation.dart';
++import 'package:flutter/services.dart';
++
++/// What Android actually says about the SOS button and notification right now.
++/// Nothing here is assumed: it is read from the phone every time (see SosPlugin.kt).
++@immutable
++class SosStatus {
++  /// Android's "Display over other apps" permission for Godfident.
++  final bool overlayGranted;
++
++  /// The person WANTS the floating button (the switch). It only appears once Android allows it.
++  final bool buttonEnabled;
++
++  /// The button is on screen at this moment.
++  final bool buttonRunning;
++
++  /// The person wants the persistent SOS notification.
++  final bool notificationEnabled;
++
++  /// Android lets Godfident post notifications at all (the app-level switch / Android 13 permission).
++  final bool notificationsAllowed;
++
++  /// The SOS notification channel was switched off in Android's settings.
++  final bool channelBlocked;
++
++  final DateTime? hiddenUntil;
++
++  /// '' | overlay_permission | overlay_failed | foreground_start_failed
++  final String lastError;
++
++  const SosStatus({
++    this.overlayGranted = false,
++    this.buttonEnabled = false,
++    this.buttonRunning = false,
++    this.notificationEnabled = false,
++    this.notificationsAllowed = false,
++    this.channelBlocked = false,
++    this.hiddenUntil,
++    this.lastError = '',
++  });
++
++  /// Used on platforms without the feature (iOS, tests): everything off.
++  static const unsupported = SosStatus();
++
++  /// The person turned the button on, but Android has not (or no longer) given the permission.
++  bool get buttonNeedsPermission => buttonEnabled && !overlayGranted;
++
++  bool get hidden => hiddenUntil != null && hiddenUntil!.isAfter(DateTime.now());
++
++  /// The persistent notification is wanted but Android will not show it.
++  bool get notificationBlocked => notificationEnabled && (!notificationsAllowed || channelBlocked);
++
++  factory SosStatus.fromMap(Map<Object?, Object?> m) {
++    final hidden = (m['hiddenUntilMs'] as num?)?.toInt() ?? 0;
++    return SosStatus(
++      overlayGranted: m['overlayGranted'] == true,
++      buttonEnabled: m['buttonEnabled'] == true,
++      buttonRunning: m['buttonRunning'] == true,
++      notificationEnabled: m['notificationEnabled'] == true,
++      notificationsAllowed: m['notificationsAllowed'] == true,
++      channelBlocked: m['channelBlocked'] == true,
++      hiddenUntil: hidden > 0 ? DateTime.fromMillisecondsSinceEpoch(hidden) : null,
++      lastError: '${m['lastError'] ?? ''}',
++    );
++  }
++}
++
++/// Dart side of the native SOS button / notification (channel `com.godfident/sos`).
++/// Every method is safe to call anywhere: on iOS or on any channel failure it returns a harmless default.
++class SosService {
++  SosService._();
++  static const MethodChannel _ch = MethodChannel('com.godfident/sos');
++  static bool get _ok => !kIsWeb && Platform.isAndroid;
++
++  static Future<SosStatus> status() async {
++    if (!_ok) return SosStatus.unsupported;
++    try {
++      final m = await _ch.invokeMethod<Map<Object?, Object?>>('status');
++      return m == null ? SosStatus.unsupported : SosStatus.fromMap(m);
++    } catch (_) {
++      return SosStatus.unsupported;
++    }
++  }
++
++  /// Returns 'ok', 'needs_permission' (the switch is saved; Android must still allow the overlay) or 'error'.
++  static Future<String> setButtonEnabled(bool on) async {
++    if (!_ok) return 'error';
++    try {
++      return await _ch.invokeMethod<String>('setButtonEnabled', {'enabled': on}) ?? 'error';
++    } catch (_) {
++      return 'error';
++    }
++  }
++
++  static Future<void> setNotificationEnabled(bool on) async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('setNotificationEnabled', {'enabled': on});
++    } catch (_) {}
++  }
++
++  /// Opens Android's "Display over other apps" page for Godfident.
++  static Future<void> requestOverlayPermission() async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('requestOverlayPermission');
++    } catch (_) {}
++  }
++
++  static Future<void> openNotificationSettings() async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('openNotificationSettings');
++    } catch (_) {}
++  }
++
++  /// Hides the floating button for [d]; it comes back by itself.
++  static Future<void> hideFor(Duration d) async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('hideFor', {'minutes': d.inMinutes < 1 ? 1 : d.inMinutes});
++    } catch (_) {}
++  }
++
++  static Future<void> showNow() async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('showNow');
++    } catch (_) {}
++  }
++
++  static Future<void> resetPosition() async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('resetPosition');
++    } catch (_) {}
++  }
++
++  /// Starts / repairs the button and notification if they are wanted (call when returning from Android settings).
++  static Future<void> refresh() async {
++    if (!_ok) return;
++    try {
++      await _ch.invokeMethod('refresh');
++    } catch (_) {}
++  }
++
++  /// true exactly once per "YES, START SOS" pressed on the floating panel. Reading it clears it.
++  static Future<bool> consumePending() async {
++    if (!_ok) return false;
++    try {
++      return await _ch.invokeMethod<bool>('consumePending') ?? false;
++    } catch (_) {
++      return false;
++    }
++  }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/lib/services/sos_session.dart godfident/lib/services/sos_session.dart
+--- godfident_orig/lib/services/sos_session.dart	1970-01-01 03:00:00.000000000 +0300
++++ godfident/lib/services/sos_session.dart	2026-10-29 01:29:50.893298645 +0300
+@@ -0,0 +1,111 @@
++import 'package:flutter/foundation.dart';
++import 'focus_session_manager.dart';
++
++/// The five-minute SOS rescue session. It is an ordinary Godfident Focus session (so it reuses the existing
++/// countdown, the app / website protection, the end-of-session notification and the completion rules) with
++/// three differences that protect privacy and discretion:
++///  * it never creates server records (no Focus or Prayer session is sent to the backend);
++///  * it does not start music on its own;
++///  * its name is neutral, because the name is shown on the lock-screen session card.
++
++enum SosOutcome {
++  /// A new five-minute session was started.
++  started,
++
++  /// A session was already running (SOS or a normal one): nothing new was started, the existing one is shown.
++  alreadyRunning,
++
++  /// A frozen (paused) session was resumed instead of starting a second one.
++  resumed,
++
++  failed,
++}
++
++@immutable
++class SosStartResult {
++  final SosOutcome outcome;
++
++  /// Whether chosen apps are REALLY being blocked by this session (false = timer only).
++  final bool appsBlocking;
++  final String? message;
++  const SosStartResult(this.outcome, {this.appsBlocking = false, this.message});
++  bool get ok => outcome != SosOutcome.failed;
++}
++
++/// What to open after SOS starts. The Bible comes first; if it cannot be reached, a video stored on the
++/// phone; if neither, the offline rescue content on the SOS screen itself (always available).
++enum RescueContent { bible, video, offline }
++
++RescueContent chooseRescueContent({required bool bibleReachable, required bool videoAvailable}) {
++  if (bibleReachable) return RescueContent.bible;
++  if (videoAvailable) return RescueContent.video;
++  return RescueContent.offline;
++}
++
++/// A session counts as finished (not ended early) when its clock ran out. A few seconds of slack covers the
++/// gap between the last tick and the phone clearing the session.
++bool sosRanToCompletion(DateTime endAt, DateTime now, {Duration slack = const Duration(seconds: 3)}) =>
++    !now.isBefore(endAt.subtract(slack));
++
++/// The honest sentence shown when the session is over, so nobody believes protection is still on.
++String sosEndedMessage({required bool completed, required bool appsWereBlocked, required bool websitesStillOn}) {
++  final head = completed ? 'Your five minutes are complete.' : 'Your session has ended.';
++  final apps = appsWereBlocked
++      ? 'The app blocking from this session has stopped.'
++      : 'No apps were being blocked during this session.';
++  final web = websitesStillOn ? ' Website protection (Safe Browsing) is separate and is still on.' : '';
++  return '$head $apps$web';
++}
++
++class SosSession {
++  SosSession._();
++  static final SosSession instance = SosSession._();
++
++  /// The neutral name of the session. It is also how the SOS screen recognises "its" session.
++  static const sessionTitle = 'Five-minute refocus';
++  static const minutes = 5;
++
++  /// Bumped when the phone says "SOS was confirmed" while the app is already open.
++  final ValueNotifier<int> launches = ValueNotifier<int>(0);
++  void nativeLaunchRequested() => launches.value++;
++
++  Future<SosStartResult>? _inFlight;
++
++  /// Starts the session the person just CONFIRMED (never call this without an explicit YES).
++  /// Safe to call twice at once or again later: it starts at most one session, because
++  ///  - concurrent calls share one future, and
++  ///  - [SessionManager.start] refuses while any session is running or frozen.
++  Future<SosStartResult> beginConfirmed() {
++    return _inFlight ??= _begin().whenComplete(() => _inFlight = null);
++  }
++
++  Future<SosStartResult> _begin() async {
++    final sm = SessionManager.instance;
++    final info = await sm.info();
++    if (info.active) {
++      if (info.frozen) {
++        // A paused session exists: continue it rather than creating a second one.
++        final ok = await sm.resume();
++        final after = await sm.info();
++        return SosStartResult(ok ? SosOutcome.resumed : SosOutcome.failed,
++            appsBlocking: after.blocking, message: ok ? null : 'Could not resume your paused session.');
++      }
++      return SosStartResult(SosOutcome.alreadyRunning, appsBlocking: info.blocking);
++    }
++    final r = await sm.start(
++      minutes: minutes,
++      purpose: 'both',
++      requireBlocking: false, // the rescue must start even if no app can be blocked; the screen says so
++      title: sessionTitle,
++      music: false,
++      serverRecords: false,
++    );
++    if (!r.ok) {
++      // Another start won the race a moment ago: show that one.
++      final again = await sm.info();
++      if (again.active) return SosStartResult(SosOutcome.alreadyRunning, appsBlocking: again.blocking);
++      return SosStartResult(SosOutcome.failed, message: r.message ?? 'Could not start the session.');
++    }
++    return SosStartResult(SosOutcome.started, appsBlocking: r.blocking);
++  }
++}
+diff -ruN -x .gradle -x .kotlin godfident_orig/test/sos/sos_logic_test.dart godfident/test/sos/sos_logic_test.dart
+--- godfident_orig/test/sos/sos_logic_test.dart	1970-01-01 03:00:00.000000000 +0300
++++ godfident/test/sos/sos_logic_test.dart	2026-10-29 10:21:49.207837591 +0300
+@@ -0,0 +1,83 @@
++import 'package:flutter_test/flutter_test.dart';
++import '../../lib/services/sos_service.dart';
++import '../../lib/services/sos_session.dart';
++
++void main() {
++  group('rescue content priority', () {
++    test('the Bible comes first, even when a video exists', () {
++      expect(chooseRescueContent(bibleReachable: true, videoAvailable: true), RescueContent.bible);
++      expect(chooseRescueContent(bibleReachable: true, videoAvailable: false), RescueContent.bible);
++    });
++    test('Bible unreachable -> a video stored on the phone', () {
++      expect(chooseRescueContent(bibleReachable: false, videoAvailable: true), RescueContent.video);
++    });
++    test('neither -> the offline rescue content on the SOS screen', () {
++      expect(chooseRescueContent(bibleReachable: false, videoAvailable: false), RescueContent.offline);
++    });
++  });
++
++  group('session completion', () {
++    final end = DateTime(2026, 10, 29, 12, 0, 0);
++    test('clock ran out = completed', () {
++      expect(sosRanToCompletion(end, end), isTrue);
++      expect(sosRanToCompletion(end, end.add(const Duration(minutes: 1))), isTrue);
++    });
++    test('a couple of seconds early still counts (tick slack)', () {
++      expect(sosRanToCompletion(end, end.subtract(const Duration(seconds: 2))), isTrue);
++    });
++    test('ending with time left is NOT completed', () {
++      expect(sosRanToCompletion(end, end.subtract(const Duration(minutes: 2))), isFalse);
++    });
++  });
++
++  group('honest end message', () {
++    test('completed, apps were blocked', () {
++      final m = sosEndedMessage(completed: true, appsWereBlocked: true, websitesStillOn: false);
++      expect(m, contains('complete'));
++      expect(m, contains('app blocking from this session has stopped'));
++      expect(m, isNot(contains('Website protection')));
++    });
++    test('ended early, nothing was blocked: does not claim apps were blocked', () {
++      final m = sosEndedMessage(completed: false, appsWereBlocked: false, websitesStillOn: false);
++      expect(m, contains('ended'));
++      expect(m, contains('No apps were being blocked'));
++      expect(m, isNot(contains('has stopped')));
++    });
++    test('says website protection is separate and still on when it is', () {
++      final m = sosEndedMessage(completed: true, appsWereBlocked: true, websitesStillOn: true);
++      expect(m, contains('Website protection'));
++      expect(m, contains('still on'));
++    });
++  });
++
++  group('SosStatus', () {
++    test('reads the phone\'s answer', () {
++      final s = SosStatus.fromMap({
++        'overlayGranted': false,
++        'buttonEnabled': true,
++        'buttonRunning': false,
++        'notificationEnabled': true,
++        'notificationsAllowed': false,
++        'channelBlocked': false,
++        'hiddenUntilMs': 0,
++        'lastError': 'overlay_permission',
++      });
++      expect(s.buttonNeedsPermission, isTrue); // wanted, but Android has not allowed it
++      expect(s.notificationBlocked, isTrue); // wanted, but Android blocks notifications
++      expect(s.hidden, isFalse);
++      expect(s.hiddenUntil, isNull);
++      expect(s.lastError, 'overlay_permission');
++    });
++    test('hidden only while the time is in the future', () {
++      final future = DateTime.now().add(const Duration(minutes: 30)).millisecondsSinceEpoch;
++      final past = DateTime.now().subtract(const Duration(minutes: 30)).millisecondsSinceEpoch;
++      expect(SosStatus.fromMap({'hiddenUntilMs': future}).hidden, isTrue);
++      expect(SosStatus.fromMap({'hiddenUntilMs': past}).hidden, isFalse);
++    });
++    test('unsupported platform: everything off, nothing needs permission', () {
++      expect(SosStatus.unsupported.buttonEnabled, isFalse);
++      expect(SosStatus.unsupported.buttonNeedsPermission, isFalse);
++      expect(SosStatus.unsupported.notificationBlocked, isFalse);
++    });
++  });
++}
