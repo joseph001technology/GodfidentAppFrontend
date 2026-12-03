@@ -85,6 +85,8 @@ class RestrictedSitesNotifier extends StateNotifier<AsyncValue<List<RestrictedSi
   Future<String?> add(String input) async {
     final d = RestrictionStore.normalizeDomain(input);
     if (d == null) return 'That is not a valid website. Try something like youtube.com';
+    final problem = RestrictionStore.domainProblem(d);
+    if (problem != null) return problem;
     final current = await _store.loadSites();
     if (current.any((s) => s.domain == d)) return '$d is already protected.';
     final next = [...current, RestrictedSite(domain: d)];
@@ -125,6 +127,8 @@ class RestrictedKeywordsNotifier extends StateNotifier<List<String>> {
   Future<String?> add(String input) async {
     final w = RestrictionStore.normalizeKeyword(input);
     if (w == null) return 'Use a word or phrase of at least 3 letters.';
+    final problem = RestrictionStore.keywordProblem(w);
+    if (problem != null) return problem;
     if (state.contains(w)) return '"$w" is already blocked.';
     final next = [...state, w];
     await _store.saveKeywords(next);

@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../core/dio_client.dart';
+import 'prayer_vault.dart';
 import 'restriction_store.dart';
 
 /// Live status of the Android-side Safe Browsing (local VPN/DNS filter).
@@ -40,7 +41,11 @@ class KeyCheck {
   final int remaining; // attempts left (-1 = unknown)
   final int lockedSeconds;
   final String? message;
-  const KeyCheck({required this.ok, this.remaining = -1, this.lockedSeconds = 0, this.message});
+
+  /// Short-lived proof the key was entered (only when the server was reached).
+  /// It opens other people\u2019s prayers, which use this same key.
+  final String? unlockToken;
+  const KeyCheck({required this.ok, this.remaining = -1, this.lockedSeconds = 0, this.message, this.unlockToken});
 }
 
 /// Wrapper over the native website-blocking channel + the Safe Browsing
@@ -260,7 +265,9 @@ class WebsiteProtectionService {
       if (m['ok'] == true) {
         await _storeLocal(key);
         await _storage.delete(key: _kLockUntil);
-        return const KeyCheck(ok: true);
+        final token = m['unlock_token']?.toString();
+        if (token != null && token.isNotEmpty) PrayerVault.instance.open(token);
+        return KeyCheck(ok: true, unlockToken: token);
       }
       final secs = (m['locked_seconds'] as num?)?.toInt() ?? 0;
       if (secs > 0) await _lockFor(secs);

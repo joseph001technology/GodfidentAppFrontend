@@ -10,6 +10,12 @@ class PrayerCategory {
 
 class Prayer {
   final int id;
+
+  /// 'self' = my own prayer, 'other' = a prayer I keep for someone else.
+  final String prayerFor;
+
+  /// Who an 'other' prayer is for (empty for my own).
+  final String personName;
   final String prayerType;
   final String title;
   final String content;
@@ -27,6 +33,8 @@ class Prayer {
 
   const Prayer({
     required this.id,
+    this.prayerFor = 'self',
+    this.personName = '',
     required this.prayerType,
     required this.title,
     required this.content,
@@ -45,6 +53,8 @@ class Prayer {
 
   factory Prayer.fromJson(Map<String, dynamic> j) => Prayer(
         id: j['id'] ?? 0,
+        prayerFor: j['prayer_for'] ?? 'self',
+        personName: j['person_name'] ?? '',
         prayerType: j['prayer_type'] ?? 'request',
         title: j['title'] ?? '',
         content: j['content'] ?? '',
@@ -63,10 +73,12 @@ class Prayer {
 
   bool get isAnswered => status == 'answered';
   bool get isActive => status == 'active';
+  bool get isForOther => prayerFor == 'other';
 
-  /// An answered prayer is a thanksgiving prayer, whatever it was before.
+  /// An answered prayer of MY OWN is a thanksgiving prayer, whatever it was before.
   /// (The server saves it that way too; this keeps older rows right as well.)
-  String get displayType => isAnswered ? 'thanksgiving' : prayerType;
+  /// Someone else's prayer keeps its type: it is simply answered or not yet.
+  String get displayType => (isAnswered && !isForOther) ? 'thanksgiving' : prayerType;
 }
 
 class PrayerStats {

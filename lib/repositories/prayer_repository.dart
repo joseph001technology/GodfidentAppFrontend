@@ -2,24 +2,58 @@ import '../core/dio_client.dart';
 import '../services/daily_activity.dart';
 import '../core/api_response.dart';
 import '../models/prayer.dart';
+import '../services/prayer_vault.dart';
+import 'package:dio/dio.dart';
 
 class PrayerRepository {
   final _dio = DioClient.instance;
 
+  /// Other people\u2019s prayers need the unlock token from the Website Protection
+  /// Key. It is attached whenever the vault is open (harmless for own prayers).
+  Options? get _vaultOptions {
+    final t = PrayerVault.instance.token;
+    return t == null ? null : Options(headers: {'X-Prayer-Unlock': t});
+  }
+
+  /// Runs a call; if the server says the vault is locked, lock it here too and
+  /// raise [PrayersLocked] so the screen can ask for the key again.
+  Future<T> _guard<T>(Future<T> Function() call) async {
+    try {
+      return await call();
+    } on DioException catch (e) {
+      if (isPrayersLocked(e)) {
+        PrayerVault.instance.lock();
+        throw const PrayersLocked();
+      }
+      rethrow;
+    }
+  }
+
+  /// My own prayers (default) or, with [prayerFor] = 'other', the prayers I keep
+  /// for other people (needs the Website Protection Key to have been entered).
   Future<List<Prayer>> getList({
     String? prayerType,
     String? status,
     String? search,
     String ordering = '-created_at',
-  }) async {
-    final res = await _dio.get('/api/prayer/', queryParameters: {
-      if (prayerType != null) 'prayer_type': prayerType,
-      if (status != null) 'status': status,
-      if (search != null && search.isNotEmpty) 'search': search,
-      'ordering': ordering,
+    String prayerFor = 'self',
+  }) {
+    if (prayerFor == 'other' && !PrayerVault.instance.isOpen) {
+      return Future.error(const PrayersLocked());
+    }
+    return _guard(() async {
+      final res = await _dio.get('/api/prayer/',
+          queryParameters: {
+            if (prayerType != null) 'prayer_type': prayerType,
+            if (status != null) 'status': status,
+            if (search != null && search.isNotEmpty) 'search': search,
+            if (prayerFor == 'other') 'prayer_for': 'other',
+            'ordering': ordering,
+          },
+          options: _vaultOptions);
+      final list = readList(res.data);
+      return (list).map((j) => Prayer.fromJson(j)).toList();
     });
-    final list = readList(res.data);
-    return (list).map((j) => Prayer.fromJson(j)).toList();
   }
 
   Future<List<PrayerCategory>> getCategories() async {
@@ -27,10 +61,10 @@ class PrayerRepository {
     return readList(res.data).map((j) => PrayerCategory.fromJson(j)).toList();
   }
 
-  Future<Prayer> getDetail(int id) async {
-    final res = await _dio.get('/api/prayer/$id/');
-    return Prayer.fromJson(readMap(res.data));
-  }
+  Future<Prayer> getDetail(int id) => _guard(() async {
+        final res = await _dio.get('/api/prayer/$id/', options: _vaultOptions);
+        return Prayer.fromJson(readMap(res.data));
+      });
 
   Future<Prayer> create({
     required String title,
@@ -40,40 +74,50 @@ class PrayerRepository {
     int? category,
     bool reminderEnabled = false,
     bool isPrivate = true,
-  }) async {
-    final res = await _dio.post('/api/prayer/', data: {
-      'title': title,
-      'content': content,
-      'prayer_type': prayerType,
-      if (scripture.isNotEmpty) 'scripture': scripture,
-      if (category != null) 'category': category,
-      'reminder_enabled': reminderEnabled,
-      'is_private': isPrivate,
-    });
-    return Prayer.fromJson(res.data);
-  }
+    String prayerFor = 'self',
+    String personName = '',
+  }) =>
+      _guard(() async {
+        final res = await _dio.post('/api/prayer/',
+            data: {
+              'title': title,
+              'content': content,
+              'prayer_type': prayerType,
+              'prayer_for': prayerFor,
+              if (prayerFor == 'other') 'person_name': personName,
+              if (scripture.isNotEmpty) 'scripture': scripture,
+              if (category != null) 'category': category,
+              'reminder_enabled': reminderEnabled,
+              'is_private': isPrivate,
+            },
+            options: _vaultOptions);
+        return Prayer.fromJson(readMap(res.data));
+      });
 
-  Future<Prayer> update(int id, Map<String, dynamic> data) async {
-    final res = await _dio.patch('/api/prayer/$id/', data: data);
-    return Prayer.fromJson(readMap(res.data));
-  }
+  Future<Prayer> update(int id, Map<String, dynamic> data) => _guard(() async {
+        final res = await _dio.patch('/api/prayer/$id/', data: data, options: _vaultOptions);
+        return Prayer.fromJson(readMap(res.data));
+      });
 
-  Future<void> delete(int id) async {
-    await _dio.delete('/api/prayer/$id/');
-  }
+  Future<void> delete(int id) => _guard(() async {
+        await _dio.delete('/api/prayer/$id/', options: _vaultOptions);
+      });
 
-  Future<void> markAnswered(int id, {String note = ''}) async {
-    await _dio.post('/api/prayer/$id/mark_answered/', data: {
-      if (note.isNotEmpty) 'note': note,
-    });
-  }
+  Future<void> markAnswered(int id, {String note = ''}) => _guard(() async {
+        await _dio.post('/api/prayer/$id/mark_answered/',
+            data: {if (note.isNotEmpty) 'note': note}, options: _vaultOptions);
+      });
 
-  Future<void> logPrayer(int id, {String note = ''}) async {
-    DailyActivity.markPrayed();
-    await _dio.post('/api/prayer/$id/log_prayer/', data: {
-      if (note.isNotEmpty) 'note': note,
-    });
-  }
+  /// Back to "unanswered" (marked answered by mistake, or it needs prayer again).
+  Future<void> reopen(int id) => _guard(() async {
+        await _dio.post('/api/prayer/$id/reopen/', data: {}, options: _vaultOptions);
+      });
+
+  Future<void> logPrayer(int id, {String note = ''}) => _guard(() async {
+        DailyActivity.markPrayed();
+        await _dio.post('/api/prayer/$id/log_prayer/',
+            data: {if (note.isNotEmpty) 'note': note}, options: _vaultOptions);
+      });
 
   /// Alias for logPrayer - records that a prayer was prayed
   Future<void> recordPrayer(int id, {String note = ''}) => logPrayer(id, note: note);

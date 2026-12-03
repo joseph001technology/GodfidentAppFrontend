@@ -115,7 +115,7 @@ class _PrayerListScreenState extends ConsumerState<PrayerListScreen> {
   }
 
   Widget _content(BuildContext context, List<Prayer> prayers) {
-    final active = prayers.where((p) => !p.isAnswered).length;
+    final active = prayers.where((p) => !p.isAnswered).length; // own prayers only: the server never sends others here
     final answered = prayers.where((p) => p.isAnswered).length;
     bool matches(Prayer p, String f) {
       switch (f) {
@@ -147,6 +147,8 @@ class _PrayerListScreenState extends ConsumerState<PrayerListScreen> {
           ),
         ),
       ]),
+      const SizedBox(height: 12),
+      _othersEntry(context),
       const SizedBox(height: 16),
       // One simple filter row: All, Active, Answered, then the categories.
       SizedBox(
@@ -182,6 +184,43 @@ class _PrayerListScreenState extends ConsumerState<PrayerListScreen> {
         for (final p in filtered) _buildPrayerCard(context, ref, p),
     ]);
   }
+
+  /// Door to the prayers I keep for other people (behind the Website Protection Key).
+  Widget _othersEntry(BuildContext context) => Material(
+        color: AppTheme.navySurface,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => context.push('/prayer/others'),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: AppTheme.navyOutline),
+            ),
+            child: Row(children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(color: AppTheme.gold.withValues(alpha: 0.16), shape: BoxShape.circle),
+                child: const Icon(Icons.groups_2_outlined, color: AppTheme.goldDark, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('Other people\u2019s prayers',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5, color: AppTheme.textPrimary)),
+                  const SizedBox(height: 2),
+                  Text('Who you are praying for, and what God has answered',
+                      style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
+                ]),
+              ),
+              Icon(Icons.lock_outline, size: 18, color: AppTheme.textMuted),
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right, color: AppTheme.textMuted),
+            ]),
+          ),
+        ),
+      );
 
   /// The Focus session card. Idle: pick a time and start. While a session runs or
   /// is frozen it shows the SAME live countdown as the Focus page, and the chips

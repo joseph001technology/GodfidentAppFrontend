@@ -61,11 +61,55 @@ class RestrictionStore {
   Future<void> saveKeywords(List<String> v) async =>
       (await SharedPreferences.getInstance()).setStringList(_kKeywords, v);
 
-  /// "  Free Movies " -> "free movies"; null if shorter than 3 letters or too long.
+  /// "  Free Movies " -> "free movies"; null if too short or too long. A trailing "*" is kept:
+  /// "porn*" also blocks longer words that start with it (pornhub). Latin words need 3+ letters
+  /// (shorter ones sit inside far too many names); 2 characters is a whole word in Chinese etc.
   static String? normalizeKeyword(String input) {
     final s = input.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
-    if (s.replaceAll(' ', '').length < 3 || s.length > 40) return null;
+    final core = s.replaceAll(RegExp(r'[\s*]'), '');
+    final latin = RegExp(r'^[a-z0-9]+$').hasMatch(core);
+    if (core.length < (latin ? 3 : 2) || s.length > 40) return null;
     return s;
+  }
+
+  /// Parts of every web address: blocking one as a "word" would block half the internet.
+  static const _structuralWords = {
+    'www', 'www2', 'www3', 'com', 'net', 'org', 'edu', 'gov', 'http', 'https', 'html', 'htm', 'php', 'api', 'cdn', 'static', 'assets',
+  };
+
+  /// A message if [normalized] (from [normalizeKeyword]) must not be used as a blocked word, else null.
+  static String? keywordProblem(String normalized) {
+    final core = normalized.replaceAll('*', '').trim();
+    if (_structuralWords.contains(core)) {
+      return '"$core" is part of every web address. Blocking it would block almost everything.';
+    }
+    return null;
+  }
+
+  /// Hosts the phone needs to work at all. Keep in step with ESSENTIAL_HOSTS in SiteMatcher.kt,
+  /// which also protects them while blocking, so an old or careless entry can never cut the phone off.
+  static const neverBlock = [
+    'googleapis.com', 'gstatic.com', 'gvt1.com', 'gvt2.com', 'android.com', 'pki.goog', 'apple.com', 'icloud.com',
+    'mzstatic.com', 'microsoft.com', 'msftconnecttest.com', 'windowsupdate.com', 'samsung.com', 'samsungapps.com',
+    'xiaomi.com', 'miui.com', 'hicloud.com', 'huawei.com', 'digicert.com', 'letsencrypt.org', 'ntp.org',
+    'cloudflare.com', 'cloudfront.net', 'akamaized.net', 'akamaihd.net', 'fastly.net', 'amazonaws.com',
+    'firebaseio.com', 'firebaseapp.com', 'onrender.com',
+  ];
+
+  static const _categoryLabels = {'co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'or', 'ne', 'go', 'gob', 'nom'};
+
+  /// A message if [domain] (already normalised) must not be blocked, else null.
+  static String? domainProblem(String domain) {
+    for (final n in neverBlock) {
+      if (domain == n || domain.endsWith('.$n')) {
+        return 'Blocking $n would stop parts of your phone (updates, notifications, sign-in) from working, so it is not allowed.';
+      }
+    }
+    final parts = domain.split('.');
+    if (parts.length == 2 && parts[1].length == 2 && _categoryLabels.contains(parts[0])) {
+      return '$domain is a whole country or category ending, not one website. Add the site itself, e.g. example.$domain';
+    }
+    return null;
   }
 
   Future<List<RestrictedApp>> loadApps() async {

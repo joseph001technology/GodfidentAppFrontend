@@ -103,92 +103,18 @@ class WebsiteBlockVpnService : VpnService() {
             }
         }
 
-        /**
-         * Sites that load from several domains. Blocking the main name alone lets the
-         * rest of the site (or its app) keep working, which is why some sites seemed
-         * "half blocked". Blocking any name in a group blocks the whole group.
-         */
-        private val SITE_GROUPS: List<Set<String>> = listOf(
-            setOf("tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com", "byteoversea.com", "ibytedtos.com", "musical.ly"),
-            setOf("youtube.com", "youtu.be", "ytimg.com", "youtube-nocookie.com", "googlevideo.com", "youtubekids.com", "yt.be"),
-            setOf("instagram.com", "cdninstagram.com", "instagr.am", "ig.me"),
-            setOf("facebook.com", "fb.com", "fb.me", "fbcdn.net", "facebook.net", "fbsbx.com", "messenger.com", "m.me"),
-            setOf("twitter.com", "x.com", "t.co", "twimg.com"),
-            setOf("snapchat.com", "sc-cdn.net", "snap-dev.net", "snapkit.com"),
-            setOf("reddit.com", "redd.it", "redditmedia.com", "redditstatic.com"),
-            setOf("netflix.com", "nflxvideo.net", "nflximg.net", "nflxext.com", "nflxso.net"),
-            setOf("twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"),
-            setOf("pinterest.com", "pinimg.com", "pin.it"),
-            setOf("whatsapp.com", "whatsapp.net", "wa.me"),
-            setOf("telegram.org", "t.me", "telegram.me", "telesco.pe", "tdesktop.com"),
-            setOf("discord.com", "discordapp.com", "discord.gg", "discordapp.net", "discord.media"),
-        )
+        // The matching rules live in SiteMatcher (pure Kotlin, tested off-device). These keep the old names.
 
-        /**
-         * Names browsers use for their own encrypted DNS ("Secure DNS"). Answering NXDOMAIN
-         * for them makes the browser fall back to the phone's DNS (which we filter).
-         */
-        private val DOH_HOSTS = setOf(
-            "dns.google", "dns.google.com", "dns64.dns.google", "cloudflare-dns.com", "one.one.one.one",
-            "mozilla.cloudflare-dns.com", "chrome.cloudflare-dns.com", "security.cloudflare-dns.com",
-            "family.cloudflare-dns.com", "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net",
-            "doh.opendns.com", "dns.opendns.com", "doh.cleanbrowsing.org", "dns.adguard.com", "dns.adguard-dns.com",
-            "dns-family.adguard.com", "doh.dns.sb", "dns.nextdns.io", "doh.mullvad.net", "dns.mullvad.net",
-            "use-application-dns.net",
-        )
+        /** True if [text] (a host name, a typed address or a search) contains a blocked word. WHOLE words only. */
+        fun hasBlockedWord(text: String, keywords: Set<String>): Boolean = SiteMatcher.hasBlockedWord(text, keywords)
 
-        private fun cleanDomain(raw: String): String =
-            raw.lowercase().trim().removePrefix("http://").removePrefix("https://")
-                .substringBefore('/').substringBefore('?').substringBefore(':').removePrefix("www.").trimEnd('.')
+        /** What was typed / opened in a browser address bar. */
+        fun addressBlocked(text: String, domains: Set<String>, keywords: Set<String>): Boolean =
+            SiteMatcher.addressBlocked(text, domains, keywords)
 
-        private fun matches(h: String, d: String) = h == d || h.endsWith(".$d")
-
-        /** Lower-case and drop separators, so "free-movies", "free movies" and "freemovies" all match "free movies". */
-        private fun squash(t: String): String =
-            t.lowercase().replace("%20", "").filter { it.isLetterOrDigit() }
-
-        /** True if [text] (a host name, a typed address or a search) contains any blocked word. */
-        fun hasBlockedWord(text: String, keywords: Set<String>): Boolean {
-            if (keywords.isEmpty() || text.isBlank()) return false
-            val t = squash(text)
-            for (k in keywords) {
-                val w = squash(k)
-                if (w.length >= 3 && t.contains(w)) return true
-            }
-            return false
-        }
-
-        /**
-         * What was typed / opened in a browser address bar: blocked if it is (or lies on) a
-         * blocked site, or contains a blocked word anywhere in the address or search text.
-         */
-        fun addressBlocked(text: String, domains: Set<String>, keywords: Set<String>): Boolean {
-            val raw = text.trim().lowercase()
-            if (raw.isEmpty()) return false
-            if (hasBlockedWord(raw, keywords)) return true
-            val host = raw.removePrefix("http://").removePrefix("https://").substringBefore('/')
-                .substringBefore('?').substringBefore('#').substringBefore(':')
-            if (host.contains('.') && !host.contains(' ') && isBlocked(host, domains)) return true
-            return false
-        }
-
-        /** True if [host] equals a blocked domain, is a subdomain of one, or belongs to the same site group. */
-        fun isBlocked(host: String, domains: Set<String>, keywords: Set<String> = emptySet()): Boolean {
-            val h = host.lowercase().trimEnd('.')
-            if (h.isEmpty()) return false
-            // Browser-level encrypted DNS would sidestep the filter entirely.
-            if (DOH_HOSTS.any { matches(h, it) }) return domains.isNotEmpty() || keywords.isNotEmpty()
-            if (hasBlockedWord(h, keywords)) return true
-            for (raw in domains) {
-                val d = cleanDomain(raw)
-                if (d.isEmpty()) continue
-                if (matches(h, d)) return true
-                for (g in SITE_GROUPS) {
-                    if (g.any { matches(d, it) } && g.any { matches(h, it) }) return true
-                }
-            }
-            return false
-        }
+        /** True if the lookup for [host] must fail (blocked site, its site group, or a blocked word in its name). */
+        fun isBlocked(host: String, domains: Set<String>, keywords: Set<String> = emptySet()): Boolean =
+            SiteMatcher.isBlocked(host, domains, keywords)
     }
 
     private var tun: ParcelFileDescriptor? = null
@@ -438,7 +364,7 @@ class WebsiteBlockVpnService : VpnService() {
             try {
                 socket = DatagramSocket()
                 protect(socket) // bypass our own VPN
-                socket.soTimeout = 4000
+                socket.soTimeout = 2000
                 val addr = InetAddress.getByName(server)
                 socket.send(DatagramPacket(query, query.size, addr, 53))
                 val buf = ByteArray(4096)

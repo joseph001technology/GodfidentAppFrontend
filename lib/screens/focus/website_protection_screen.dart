@@ -527,8 +527,14 @@ class _WebsiteProtectionScreenState extends ConsumerState<WebsiteProtectionScree
           style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, letterSpacing: 1, color: AppTheme.textMuted)),
       const SizedBox(height: 4),
       Text(
-        'Any website address or search containing one of these words is blocked. You are taken out of the page and sent to your Universal Rules or the Bible.',
+        'Any website address or search containing one of these WHOLE words is blocked. You are taken out of the page and sent to your Universal Rules or the Bible.',
         style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+      ),
+      const SizedBox(height: 4),
+      Text(
+        'Whole words only: "sex" does not touch "essex", and "ass" does not touch "class". '
+        'End a word with * to also block longer words that start with it: "porn*" blocks pornhub.',
+        style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
       ),
       const SizedBox(height: 10),
       Row(children: [
@@ -536,7 +542,7 @@ class _WebsiteProtectionScreenState extends ConsumerState<WebsiteProtectionScree
           child: TextField(
             controller: _wordCtrl,
             autocorrect: false,
-            decoration: const InputDecoration(hintText: 'a word, e.g. casino'),
+            decoration: const InputDecoration(hintText: 'a word, e.g. casino or porn*'),
             onSubmitted: (_) => _addWord(),
           ),
         ),
@@ -554,13 +560,18 @@ class _WebsiteProtectionScreenState extends ConsumerState<WebsiteProtectionScree
       if (_wordError != null) _err(_wordError!),
       const SizedBox(height: 6),
       Text(
-        'Once a word is added it cannot be removed.',
+        'Tap x on a word to stop blocking it. This list is only visible after entering your key.',
         style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
       ),
       const SizedBox(height: 10),
       Wrap(spacing: 8, runSpacing: 8, children: [
-        // No delete on purpose: once a word is added it stays blocked.
-        for (final w in words) Chip(label: Text(w)),
+        // Removable here because this whole screen sits behind the key. A word that was added
+        // by mistake (and blocks too much) must be fixable, or it could make the phone unusable.
+        for (final w in words)
+          Chip(
+            label: Text(w),
+            onDeleted: () => ref.read(restrictedKeywordsProvider.notifier).remove(w),
+          ),
       ]),
       if (words.isEmpty)
         Text('No words yet.', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),

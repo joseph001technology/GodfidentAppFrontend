@@ -19,6 +19,8 @@ import '../screens/reading_plans/plan_day_screen.dart';
 import '../screens/prayer/prayer_list_screen.dart';
 import '../screens/prayer/prayer_form_screen.dart';
 import '../screens/prayer/prayer_detail_screen.dart';
+import '../screens/prayer/other_prayers_screen.dart';
+import '../screens/prayer/other_prayer_detail_screen.dart';
 import '../screens/prayer/prayer_stats_screen.dart';
 import '../screens/analytics/dashboard_screen.dart';
 import '../screens/search/global_search_screen.dart';
@@ -175,6 +177,28 @@ final routerProvider = Provider<GoRouter>((ref) {
                 redirect: (_, __) => '/focus', // one Focus for everything: prayer + Bible time
               ),
               GoRoute(path: 'stats', builder: (_, __) => const PrayerStatsScreen()),
+              // Prayers I keep for OTHER people: a list, and one detail page each.
+              // Behind the Website Protection Key. Declared before ':id' so "others" is not read as an id.
+              GoRoute(
+                path: 'others',
+                builder: (_, __) => const OtherPrayersScreen(),
+                routes: [
+                  GoRoute(path: 'new', builder: (_, __) => const PrayerFormScreen(forOther: true)),
+                  GoRoute(
+                    path: ':id',
+                    builder: (_, state) => OtherPrayerDetailScreen(id: int.parse(state.pathParameters['id']!)),
+                    routes: [
+                      GoRoute(
+                        path: 'edit',
+                        builder: (_, state) => PrayerFormScreen(
+                          prayerId: int.parse(state.pathParameters['id']!),
+                          forOther: true,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
               GoRoute(
                 path: ':id',
                 builder: (_, state) => PrayerDetailScreen(id: int.parse(state.pathParameters['id']!)),

@@ -5,11 +5,16 @@ import '../../core/dio_client.dart';
 import '../../repositories/prayer_repository.dart';
 import '../../services/notification_service.dart';
 import '../../services/prayer_notifications.dart';
+import '../../services/prayer_vault.dart';
+import 'prayer_key_panel.dart';
 import 'prayer_reminders_sheet.dart';
 
 class PrayerFormScreen extends ConsumerStatefulWidget {
   final int? prayerId;
-  const PrayerFormScreen({super.key, this.prayerId});
+
+  /// Opened from "Other people\u2019s prayers": the prayer is for someone else.
+  final bool forOther;
+  const PrayerFormScreen({super.key, this.prayerId, this.forOther = false});
 
   @override
   ConsumerState<PrayerFormScreen> createState() => _PrayerFormScreenState();
@@ -20,7 +25,10 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
   final _title   = TextEditingController();
   final _content = TextEditingController();
   final _scripture = TextEditingController();
+  final _name = TextEditingController();
   String _type = 'request';
+  late bool _forOther = widget.forOther;
+  bool _vaultOpenedHere = false; // the key was entered from THIS form: lock again when it closes
   bool _loading = false;
   String? _error;
   final _reminder = PrayerReminderDraft();
@@ -41,6 +49,8 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
       final r = await PrayerNotifications.getPrayerReminder(id);
       if (!mounted) return;
       setState(() {
+        _forOther = p.isForOther;
+        _name.text = p.personName;
         _title.text = p.title;
         _content.text = p.content;
         _scripture.text = p.scripture;
@@ -61,8 +71,27 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
 
   @override
   void dispose() {
-    _title.dispose(); _content.dispose(); _scripture.dispose();
+    _title.dispose(); _content.dispose(); _scripture.dispose(); _name.dispose();
+    if (_vaultOpenedHere) PrayerVault.instance.lock();
     super.dispose();
+  }
+
+  /// "For me / For someone else". Choosing someone else asks for the key first.
+  Future<void> _chooseFor(bool other) async {
+    if (!other) {
+      setState(() => _forOther = false);
+      return;
+    }
+    final wasOpen = PrayerVault.instance.isOpen;
+    final ok = await ensurePrayerVaultOpen(context);
+    if (!mounted) return;
+    if (ok) {
+      if (!wasOpen) _vaultOpenedHere = true;
+      setState(() {
+        _forOther = true;
+        if (_type == 'request') _type = 'intercession';
+      });
+    }
   }
 
   Future<void> _save() async {
@@ -78,7 +107,9 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
           content: _content.text.trim(),
           prayerType: _type,
           scripture: _scripture.text.trim(),
-          reminderEnabled: _reminder.on,
+          reminderEnabled: !_forOther && _reminder.on,
+          prayerFor: _forOther ? 'other' : 'self',
+          personName: _forOther ? _name.text.trim() : '',
         );
         prayerId = created.id;
       } else {
@@ -87,18 +118,24 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
           'content': _content.text.trim(),
           'prayer_type': _type,
           'scripture': _scripture.text.trim(),
-          'reminder_enabled': _reminder.on,
+          if (_forOther) 'person_name': _name.text.trim(),
+          if (!_forOther) 'reminder_enabled': _reminder.on,
         });
         prayerId = widget.prayerId!;
       }
       // "Remind me to pray for this": a phone alarm, so it works offline.
-      if (_reminder.on) {
+      // (Not for other people\u2019s prayers: those stay out of the everyday lists.)
+      if (_forOther) {
+        // nothing to schedule
+      } else if (_reminder.on) {
         await NotificationService().ensureReminderPermissions();
         await PrayerNotifications.setPrayerReminder(_reminder.toSetting(prayerId, title));
       } else {
         await PrayerNotifications.clearPrayerReminder(prayerId);
       }
       if (mounted) Navigator.of(context).pop(true);
+    } on PrayersLocked {
+      setState(() => _error = 'Your key timed out. Go back and open other people\u2019s prayers again.');
     } on DioException catch (e) {
       setState(() => _error = extractError(e));
     } finally {
@@ -109,7 +146,11 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(widget.prayerId == null ? 'New Prayer' : 'Edit Prayer')),
+      appBar: AppBar(
+        title: Text(_forOther
+            ? (widget.prayerId == null ? 'Prayer for someone' : 'Edit prayer')
+            : (widget.prayerId == null ? 'New Prayer' : 'Edit Prayer')),
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
         child: Form(
@@ -128,6 +169,33 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
                   ),
                   child: Text(_error!, style: const TextStyle(color: Colors.redAccent)),
                 ),
+              // Whose prayer is it? Only when starting a brand-new prayer from the main list.
+              if (widget.prayerId == null && !widget.forOther) ...[
+                SegmentedButton<bool>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: false, icon: Icon(Icons.person_outline), label: Text('For me')),
+                    ButtonSegment(value: true, icon: Icon(Icons.lock_outline), label: Text('For someone else')),
+                  ],
+                  selected: {_forOther},
+                  onSelectionChanged: (v) => _chooseFor(v.first),
+                ),
+                const SizedBox(height: 16),
+              ],
+              if (_forOther) ...[
+                TextFormField(
+                  controller: _name,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.next,
+                  decoration: const InputDecoration(
+                    labelText: 'Who is this prayer for?',
+                    hintText: 'Name',
+                    prefixIcon: Icon(Icons.person_outline),
+                  ),
+                  validator: (v) => (!_forOther || (v ?? '').trim().isEmpty) ? 'Enter their name' : null,
+                ),
+                const SizedBox(height: 14),
+              ],
               DropdownButtonFormField<String>(
                 initialValue: _type,
                 decoration: const InputDecoration(labelText: 'Type'),
@@ -140,14 +208,15 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
               const SizedBox(height: 14),
               TextFormField(
                 controller: _title,
-                decoration: const InputDecoration(labelText: 'Title'),
+                decoration: InputDecoration(labelText: _forOther ? 'Prayer title' : 'Title'),
                 validator: (v) => (v == null || v.isEmpty) ? 'Title is required' : null,
                 textInputAction: TextInputAction.next,
               ),
               const SizedBox(height: 14),
               TextFormField(
                 controller: _content,
-                decoration: const InputDecoration(labelText: 'Prayer', alignLabelWithHint: true),
+                decoration: InputDecoration(
+                    labelText: _forOther ? 'Details of the prayer' : 'Prayer', alignLabelWithHint: true),
                 maxLines: 5,
                 validator: (v) => (v == null || v.isEmpty) ? 'Prayer content is required' : null,
               ),
@@ -162,7 +231,7 @@ class _PrayerFormScreenState extends ConsumerState<PrayerFormScreen> {
                 textInputAction: TextInputAction.done,
               ),
               const SizedBox(height: 18),
-              PrayerReminderPicker(draft: _reminder, onChanged: () => setState(() {})),
+              if (!_forOther) PrayerReminderPicker(draft: _reminder, onChanged: () => setState(() {})),
               const SizedBox(height: 24),
               ElevatedButton(
                 onPressed: _loading ? null : _save,
